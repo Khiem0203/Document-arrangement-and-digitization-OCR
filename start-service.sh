@@ -116,7 +116,9 @@ start_spellfix_service() {
     local log_file="$LOG_DIR/spellfix/spellfix_service_$(date +%Y%m%d_%H%M%S).log"
     echo "Starting ProtonX Spellfix Microservice on port 8006..."
     nohup "$UVICORN" app.spellfix_api:app --host 0.0.0.0 --port 8006 > "$log_file" 2>&1 &
-    echo "  PID: $!  Log: $log_file"
+    SPELLFIX_PID=$!
+    SPELLFIX_LOG="$log_file"
+    echo "  PID: $SPELLFIX_PID  Log: $log_file"
 }
 
 start_detectron2_phieutin_service() {
@@ -178,15 +180,22 @@ if [ "${ENABLE_ML_SPELL_FIX:-true}" = "true" ]; then
     _SPELLFIX_WAIT=${SPELLFIX_WAIT_SECONDS:-120}
     echo "Waiting for ProtonX spellfix at $_SPELLFIX_BASE/health (max ${_SPELLFIX_WAIT}s) ..."
     _waited=0
-    until curl -sf "$_SPELLFIX_BASE/health" > /dev/null 2>&1; do
+    until curl -sf --max-time 3 "$_SPELLFIX_BASE/health" > /dev/null 2>&1; do
+        # Tiến trình ProtonX đã thoát (lỗi thư viện, lỗi nạp model, hết VRAM...) -> thôi chờ ngay
+        if [ -n "$SPELLFIX_PID" ] && ! kill -0 "$SPELLFIX_PID" 2>/dev/null; then
+            echo "Warning: ProtonX service exited during startup (see $SPELLFIX_LOG) -> workers will bypass ProtonX (flow: OCR -> rules)."
+            break
+        fi
         if [ "$_waited" -ge "$_SPELLFIX_WAIT" ]; then
             echo "Warning: ProtonX not ready after ${_SPELLFIX_WAIT}s -> workers will bypass ProtonX (flow: OCR -> rules)."
             break
         fi
-        sleep 5
-        _waited=$((_waited + 5))
+        sleep 2
+        _waited=$((_waited + 2))
     done
-    [ "$_waited" -lt "$_SPELLFIX_WAIT" ] && echo "ProtonX spellfix is ready."
+    if curl -sf --max-time 3 "$_SPELLFIX_BASE/health" > /dev/null 2>&1; then
+        echo "ProtonX spellfix is ready."
+    fi
 fi
 
 start_fastapi_server

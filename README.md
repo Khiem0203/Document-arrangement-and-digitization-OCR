@@ -569,7 +569,15 @@ Interactive API documentation is available at `http://localhost:9090/docs`.
 
 ## Operations and Monitoring
 
-- **Logs.** Logs are written to `logs/` with subfolders per component (`api`, `process`, `chinhly`, `phieutin`, `db`, `spellfix`). The connection check performed at worker startup (PostgreSQL, vLLM, both Detectron2 services and ProtonX) is recorded in `logs/startup_connections.log`. Each text changed by ProtonX is logged by the process workers as `ML spell fix [LABEL]: 'before' -> 'after'`.
+- **Logs.** Logs are written to `logs/` with subfolders per component (`api`, `process`, `chinhly`, `phieutin`, `db`, `spellfix`). The connection check performed at worker startup (PostgreSQL, vLLM, both Detectron2 services and ProtonX) is recorded in `logs/startup_connections.log`. Spelling corrections are logged in separate daily files in `logs/spellfix/`, one per correction source:
+
+  | File | Content |
+  |---|---|
+  | `protonx_changes_YYYYMMDD.log` | Every text changed by ProtonX: Celery task ID, label, text before and after, and the changed words (for example `'HOACH'->'HOẠCH'`). Also records when ProtonX is enabled, unavailable at startup, or bypassed after a failure. |
+  | `dictionary_changes_YYYYMMDD.log` | Every text changed by `spell_dict.xlsx`: Celery task ID, label, text before and after, and the dictionary entries applied (for example `'quyet dinh'->'Quyết định'`). |
+  | `spellfix_service_*.log` | ProtonX service log: request count, number of texts changed and processing time per request, and model outputs rejected because their length differs too much from the original. |
+
+  The task ID (`task=api` for `/api/crop-ocr`) matches the ID in the process worker logs.
 - **Queues.** The RabbitMQ management UI is available at `http://<host>:15672`.
 - **Workers.** Flower provides worker inspection and is required for the `/api/workers/*` endpoints:
 

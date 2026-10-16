@@ -24,7 +24,16 @@ ENABLE_SPELL_FIX = os.getenv("ENABLE_SPELL_FIX", "true").strip().lower() in ("1"
 # Sửa chính tả bằng model ProtonX (dịch vụ app/spellfix_api.py), chạy trước các quy tắc sửa hiện có
 ENABLE_ML_SPELL_FIX = os.getenv("ENABLE_ML_SPELL_FIX", "true").strip().lower() in ("1", "true", "yes")
 SPELLFIX_API_URL = os.getenv("SPELLFIX_API_URL", "http://localhost:8006/spellfix/correct")
-SPELLFIX_TIMEOUT = float(os.getenv("SPELLFIX_TIMEOUT", "60"))
+def _env_float(name: str, default: float) -> float:
+    """Đọc số thực từ .env; giá trị sai định dạng thì dùng mặc định thay vì làm hỏng import."""
+    try:
+        return float(os.getenv(name, default))
+    except (TypeError, ValueError):
+        logger.warning(f"Invalid {name}={os.getenv(name)!r}, using default {default}")
+        return default
+
+
+SPELLFIX_TIMEOUT = _env_float("SPELLFIX_TIMEOUT", 60.0)
 SPELLFIX_LABELS = {l.strip().upper() for l in os.getenv("SPELLFIX_LABELS", "ORG,VV,THELOAI,SENDTO").split(",") if l.strip()}
 
 import unicodedata
@@ -386,6 +395,60 @@ _DVHC_PATH = _SPELLCHECK_DIR / 'dvhc_2021.json'
 _spell_cache: list | None = None
 _spell_mtime: float = 0.0
 
+# ── Log sửa lỗi chính tả: mỗi nguồn sửa một file riêng trong logs/spellfix/ ──
+_SPELL_LOG_DIR = _Path(__file__).resolve().parent.parent / 'logs' / 'spellfix'
+
+
+def _change_logger(name: str, prefix: str) -> logging.Logger:
+    """Logger ghi file riêng theo ngày (dùng chung giữa các worker), không lẫn vào log worker."""
+    lg = logging.getLogger(name)
+    if not lg.handlers:
+        lg.setLevel(logging.INFO)
+        lg.propagate = False
+        try:
+            from datetime import datetime as _dt
+            _SPELL_LOG_DIR.mkdir(parents=True, exist_ok=True)
+            handler = logging.FileHandler(_SPELL_LOG_DIR / f"{prefix}_{_dt.now():%Y%m%d}.log", encoding='utf-8')
+            handler.setFormatter(logging.Formatter('[%(asctime)s] [pid %(process)d] %(levelname)s %(message)s'))
+            lg.addHandler(handler)
+        except Exception as e:
+            # Không ghi được file log (quyền, đầy đĩa...) thì bỏ log, không được làm hỏng luồng xử lý
+            logger.warning(f"Cannot create spellfix log file {prefix} in {_SPELL_LOG_DIR}: {e}")
+            lg.addHandler(logging.NullHandler())
+    return lg
+
+
+protonx_log = _change_logger('spellfix.protonx', 'protonx_changes')        # ProtonX
+dictionary_log = _change_logger('spellfix.dictionary', 'dictionary_changes')  # spell_dict.xlsx
+
+
+def _task_tag() -> str:
+    """task id của Celery để đối chiếu với log worker; ngoài Celery (API /crop-ocr) ghi 'api'."""
+    try:
+        from celery import current_task
+        if current_task and current_task.request.id:
+            return f"task={current_task.request.id}"
+    except Exception:
+        pass
+    return "task=api"
+
+
+def _word_changes(before: str, after: str) -> str:
+    """Liệt kê các cụm từ bị đổi, ví dụ: 'hoach'->'hoạch'; 'chưc'->'chức'."""
+    import difflib
+    a, b = before.split(), after.split()
+    pairs = [f"{' '.join(a[i1:i2])!r}->{' '.join(b[j1:j2])!r}"
+             for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(a=a, b=b, autojunk=False).get_opcodes()
+             if tag != 'equal']
+    return '; '.join(pairs)
+
+
+def log_protonx_change(label: str, before: str, after: str) -> None:
+    try:
+        protonx_log.info(f"{_task_tag()} [{label}] {before!r} -> {after!r} | changes: {_word_changes(before, after)}")
+    except Exception as e:
+        logger.warning(f"Cannot log ProtonX change: {e}")
+
 
 def _match_word_case(src: str, word: str) -> str:
     letters = [c for c in src if c.isalpha()]
@@ -473,15 +536,20 @@ def check_spellfix(force: bool = False) -> bool:
         return False
     if _spellfix_available is not None and not force:
         return _spellfix_available
-    url = spellfix_health_url()
+    url = SPELLFIX_API_URL
     try:
-        response = requests.get(url, timeout=float(os.getenv("SPELLFIX_HEALTH_TIMEOUT", "3")))
+        url = spellfix_health_url()
+        response = requests.get(url, timeout=_env_float("SPELLFIX_HEALTH_TIMEOUT", 3.0))
         response.raise_for_status()
         _spellfix_available = True
-        logger.info(f"ProtonX spellfix [OK] {url} -> flow: OCR -> ProtonX -> rules")
+        msg = f"ProtonX spellfix [OK] {url} -> flow: OCR -> ProtonX -> rules"
+        logger.info(msg)
+        protonx_log.info(msg)
     except Exception as e:
         _spellfix_available = False
-        logger.warning(f"ProtonX spellfix [FAIL] {url} ({e}) -> ProtonX bypassed, flow: OCR -> rules")
+        msg = f"ProtonX spellfix [FAIL] {url} ({e}) -> ProtonX bypassed, flow: OCR -> rules"
+        logger.warning(msg)
+        protonx_log.warning(msg)
     return _spellfix_available
 
 
@@ -494,20 +562,32 @@ def ml_spell_fix(texts: list) -> list:
         response = requests.post(SPELLFIX_API_URL, json={"texts": texts}, timeout=SPELLFIX_TIMEOUT)
         response.raise_for_status()
         fixed = response.json().get("texts", [])
-        if len(fixed) != len(texts):
-            raise ValueError(f"expected {len(texts)} texts, got {len(fixed)}")
+        if not isinstance(fixed, list) or len(fixed) != len(texts):
+            raise ValueError(f"expected a list of {len(texts)} texts, got {fixed!r:.200}")
+        if not all(isinstance(t, str) for t in fixed):
+            raise ValueError(f"response contains non-string items: {fixed!r:.200}")
         return fixed
     except Exception as e:
         _spellfix_available = False
-        logger.error(f"ProtonX spellfix failed ({e}) -> ProtonX bypassed for this process until restart, using rules only")
+        msg = f"{_task_tag()} ProtonX spellfix failed ({e}) -> ProtonX bypassed for this process until restart, using rules only"
+        logger.error(msg)
+        protonx_log.error(msg)
         return texts
 
 
-def fix_spelling(text: str) -> str:
+def fix_spelling(text: str, label: str = "") -> str:
     if not text or not ENABLE_SPELL_FIX:
         return text
+    original, applied = text, []
     for pat, replacer in _load_spell_dict():
-        text = pat.sub(replacer, text)
+        def _record(m, replacer=replacer):
+            new = replacer(m)
+            if new != m.group(0):
+                applied.append(f"{m.group(0)!r}->{new!r}")
+            return new
+        text = pat.sub(_record, text)
+    if applied:
+        dictionary_log.info(f"{_task_tag()} [{label or '-'}] {original!r} -> {text!r} | entries: {'; '.join(applied)}")
     return fix_place_names(text)
 
 

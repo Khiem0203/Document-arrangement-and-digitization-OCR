@@ -9,7 +9,7 @@ import asyncio
 import httpx
 from celery.utils.log import get_task_logger
 celery_logger = get_task_logger(__name__)
-from .utils import convertPDFImage, variants, process_text, is_box_in_top_left, normalize_abbrevs, capitalize_after_admin_units, chuan_hoa_tac_gia, sentence_case, fix_spelling, fix_place_names, ml_spell_fix, SPELLFIX_LABELS
+from .utils import convertPDFImage, variants, process_text, is_box_in_top_left, normalize_abbrevs, capitalize_after_admin_units, chuan_hoa_tac_gia, sentence_case, fix_spelling, fix_place_names, ml_spell_fix, SPELLFIX_LABELS, log_protonx_change
 from .vision_service import call_vllm, call_vllm_async, call_vllm_base64, encode_image_to_base64_resize
 from .get_config_schema import get_fields, extract_date_format, get_fields_by_name
 from .detect_color import detect_colors_in_image
@@ -144,17 +144,25 @@ def _crop_numberpage(image, out_path: str) -> str:
 
 
 def _apply_ml_spell_fix(crops, texts, logger):
-    """Bước ProtonX: sửa text OCR của các nhãn trong SPELLFIX_LABELS trước khi áp quy tắc sửa hiện có."""
-    idx = [i for i, (c, t) in enumerate(zip(crops, texts)) if t and c["label"] in SPELLFIX_LABELS]
-    if not idx:
+    """Bước ProtonX: sửa text OCR của các nhãn trong SPELLFIX_LABELS trước khi áp quy tắc sửa hiện có.
+
+    Mọi lỗi trong bước này đều bị chặn tại đây: trả nguyên text OCR để luồng quy tắc chạy tiếp.
+    """
+    try:
+        idx = [i for i, (c, t) in enumerate(zip(crops, texts)) if t and c.get("label") in SPELLFIX_LABELS]
+        if not idx:
+            return texts
+        fixed = ml_spell_fix([texts[i] for i in idx])
+        out = list(texts)
+        for i, new in zip(idx, fixed):
+            if isinstance(new, str) and new and new != out[i]:
+                logger.info(f"ML spell fix [{crops[i]['label']}]: {out[i]!r} -> {new!r}")
+                log_protonx_change(crops[i]['label'], out[i], new)
+                out[i] = new
+        return out
+    except Exception as e:
+        logger.error(f"ProtonX step failed unexpectedly ({e}), continuing with OCR text and rules only", exc_info=True)
         return texts
-    fixed = ml_spell_fix([texts[i] for i in idx])
-    out = list(texts)
-    for i, new in zip(idx, fixed):
-        if new and new != out[i]:
-            logger.info(f"ML spell fix [{crops[i]['label']}]: {out[i]!r} -> {new!r}")
-            out[i] = new
-    return out
 
 
 def _ocr_cropped_image_processing(image_base64, logger):
@@ -169,8 +177,14 @@ def _ocr_cropped_image_processing(image_base64, logger):
         result = ""
     if result:
         result = ' '.join(result.split('\n')).strip()
-        result = ml_spell_fix([result])[0]
-        result = capitalize_after_admin_units(normalize_abbrevs(fix_spelling(sentence_case(result))))
+        try:
+            fixed = ml_spell_fix([result])[0]
+            if isinstance(fixed, str) and fixed and fixed != result:
+                log_protonx_change('CROP', result, fixed)
+                result = fixed
+        except Exception as e:
+            logger.error(f"ProtonX step failed unexpectedly ({e}), continuing with OCR text and rules only")
+        result = capitalize_after_admin_units(normalize_abbrevs(fix_spelling(sentence_case(result), label='CROP')))
     return result
 
 def _run_detection_and_ocr(image_paths, logger, request_id: str = "N/A"):
@@ -334,7 +348,7 @@ def _run_detection_and_ocr(image_paths, logger, request_id: str = "N/A"):
             elif label == 'VV':
                 text = text.replace("\n", " ").strip()
             elif label == 'THELOAI':
-                text = normalize_abbrevs(fix_spelling(sentence_case(text)))
+                text = normalize_abbrevs(fix_spelling(sentence_case(text), label=label))
             elif label in _ABBREV_LABELS:
                 text = capitalize_after_admin_units(normalize_abbrevs(fix_place_names(text)))
             final_ocr[label].append(text)
@@ -555,7 +569,7 @@ def _run_detection_and_ocr_chinhly(image_paths, logger, request_id: str = "N/A")
             elif label == 'VV':
                 text = text.replace("\n", " ").strip()
             elif label == 'THELOAI':
-                text = normalize_abbrevs(fix_spelling(sentence_case(text)))
+                text = normalize_abbrevs(fix_spelling(sentence_case(text), label=label))
             elif label in _ABBREV_LABELS:
                 text = capitalize_after_admin_units(normalize_abbrevs(fix_place_names(text)))
             final_ocr[label].append(text)

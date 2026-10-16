@@ -95,7 +95,11 @@ def _accept(original: str, corrected: str) -> str:
     if not corrected:
         return original
     ratio = len(corrected) / max(len(original), 1)
-    return corrected if MIN_LEN_RATIO <= ratio <= MAX_LEN_RATIO else original
+    if MIN_LEN_RATIO <= ratio <= MAX_LEN_RATIO:
+        return corrected
+    logger.warning(f"REJECTED (length ratio {ratio:.2f} outside {MIN_LEN_RATIO}-{MAX_LEN_RATIO}), "
+                   f"keep original: {original!r} | model output: {corrected!r}")
+    return original
 
 
 def correct_texts(texts: List[str]) -> List[str]:
@@ -136,7 +140,12 @@ def _warmup():
 
 @app.post("/spellfix/correct", response_model=CorrectResponse)
 def correct(req: CorrectRequest):
-    return CorrectResponse(texts=correct_texts(req.texts))
+    import time
+    t0 = time.time()
+    texts = correct_texts(req.texts)
+    changed = sum(1 for a, b in zip(req.texts, texts) if a != b)
+    logger.info(f"request: {len(req.texts)} texts, {changed} changed, {time.time() - t0:.2f}s")
+    return CorrectResponse(texts=texts)
 
 
 @app.get("/health")
