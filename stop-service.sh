@@ -1,24 +1,28 @@
 #!/bin/bash
-# stop-services.sh - Stops all non-Dockerized application components.
+# Dừng các thành phần OCR (không gồm RabbitMQ, PostgreSQL chạy bằng Docker).
 
 echo "========================================"
 echo "  Stopping OCR Pipeline Services"
 echo "========================================"
 
-# --- Gracefully stop Celery workers ---
-# The 'pkill -f' command finds processes whose command line matches the string.
-# This is a reliable way to target the specific Celery workers for this app.
-echo "--> Sending TERM signal to Celery workers..."
-pkill -f "celery -A app.celery_app worker"
-# pkill -f "celery -A app.celery_app flower --port=5555"
-if [ $? -eq 0 ]; then
-    echo "    Signal sent. Waiting for workers to shut down gracefully..."
-    sleep 5 # Give workers a few seconds to finish current tasks if possible
-else
-    echo "    No running Celery workers found."
-fi
+#   ./stop-service.sh        chờ task đang chạy xong (tối đa STOP_WAIT_SECONDS, mặc định 300s)
+#   ./stop-service.sh --now  dừng ngay, task trả lại RabbitMQ
+# Task chưa xong được xử lý tiếp khi chạy lại start-service.sh.
 
-# --- Stop the FastAPI/Uvicorn server ---
+STOP_WAIT_SECONDS=${STOP_WAIT_SECONDS:-300}
+CELERY_PATTERN="celery -A app.celery_app worker"
+
+# PID tiến trình chính của worker; chỉ gửi tín hiệu cho tiến trình chính để worker dừng đúng cách.
+_celery_main_pids() {
+    local all p ppid
+    all=$(pgrep -f "$CELERY_PATTERN")
+    for p in $all; do
+        ppid=$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')
+        echo "$all" | grep -qx "$ppid" || echo "$p"
+    done
+}
+
+# Dừng API trước để không nhận yêu cầu mới
 echo "--> Sending TERM signal to FastAPI (Uvicorn) server..."
 pkill -f "uvicorn app.main_celery:app"
 if [ $? -eq 0 ]; then
@@ -27,7 +31,31 @@ else
     echo "    FastAPI server not found."
 fi
 
-# --- Stop the Detectron2 Microservice ---
+# Dừng worker trước Detectron2/ProtonX, để task đang chạy không nhận kết quả rỗng
+MAIN_PIDS=$(_celery_main_pids)
+if [ -z "$MAIN_PIDS" ]; then
+    echo "--> No running Celery workers found."
+else
+    if [ "$1" != "--now" ]; then
+        echo "--> Stopping Celery workers gracefully (waiting up to ${STOP_WAIT_SECONDS}s for running tasks)..."
+        kill -TERM $MAIN_PIDS 2>/dev/null
+        _waited=0
+        while pgrep -f "$CELERY_PATTERN" > /dev/null && [ "$_waited" -lt "$STOP_WAIT_SECONDS" ]; do
+            sleep 2
+            _waited=$((_waited + 2))
+        done
+    fi
+    if pgrep -f "$CELERY_PATTERN" > /dev/null; then
+        echo "--> Stopping Celery workers now: running tasks are returned to RabbitMQ and will rerun on next start."
+        MAIN_PIDS=$(_celery_main_pids)
+        [ -n "$MAIN_PIDS" ] && kill -QUIT $MAIN_PIDS 2>/dev/null
+        sleep 5
+        pkill -KILL -f "$CELERY_PATTERN"
+    fi
+    echo "    Celery workers stopped."
+fi
+
+# Detectron2 văn bản
 echo "--> Sending TERM signal to Detectron2 service..."
 pkill -f "uvicorn app.detectron2_api:app"
 if [ $? -eq 0 ]; then
@@ -36,7 +64,7 @@ else
     echo "    Detectron2 service not found."
 fi
 
-# --- Stop the Detectron2 Phieutin Microservice ---
+# Detectron2 phiếu tin
 echo "--> Sending TERM signal to Detectron2 Phieutin service..."
 pkill -f "uvicorn app.detectron2_phieutin_api:app"
 if [ $? -eq 0 ]; then
@@ -45,7 +73,7 @@ else
     echo "    Detectron2 Phieutin service not found."
 fi
 
-# --- Stop the ProtonX Spellfix Microservice ---
+# ProtonX
 echo "--> Sending TERM signal to Spellfix service..."
 pkill -f "uvicorn app.spellfix_api:app"
 if [ $? -eq 0 ]; then

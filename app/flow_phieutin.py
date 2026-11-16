@@ -36,10 +36,7 @@ _PHIEUTIN_PREFIX_MAP = {
 
 
 def detectron_process_phieutin(image_path: str, request_id: str = "N/A") -> list:
-    """
-    Call Detectron2 phieutin microservice API (port 8010).
-    Classes: key, tenkho, tenphong, soluutru, tenhoso, thoigian, soluong, thoihan, tinhtrang
-    """
+    """Gọi dịch vụ Detectron2 phiếu tin (cổng 8010)."""
     try:
         with open(image_path, 'rb') as img_file:
             img_data = img_file.read()
@@ -62,7 +59,7 @@ def detectron_process_phieutin(image_path: str, request_id: str = "N/A") -> list
 
 
 def _strip_phieutin_prefix(text: str, patterns) -> str:
-    """Strip label prefix khỏi đầu chuỗi OCR. patterns là list, thử từng pattern theo thứ tự."""
+    """Bỏ nhãn in sẵn ở đầu chuỗi, thử lần lượt từng mẫu."""
     if isinstance(patterns, str):
         patterns = [patterns]
     for pattern in patterns:
@@ -73,11 +70,7 @@ def _strip_phieutin_prefix(text: str, patterns) -> str:
 
 
 def _strip_phieutin_residual_junk(text: str) -> str:
-    """Xóa số thứ tự + dấu chấm còn sót lại ở đầu chuỗi sau khi đã strip label
-    (vd: '2.BC336' -> 'BC336'), sau đó xóa sạch MỌI dấu hai chấm (':' hoặc full-width '：')
-    ở bất kỳ vị trí nào trong chuỗi — vì giá trị thật của các trường này không bao giờ chứa dấu hai chấm.
-    Xóa không neo vị trí đầu chuỗi (không dùng ^) để tránh bị ký tự ẩn (vd: khoảng trắng/ký tự rác
-    do OCR chèn trước dấu ':') làm regex anchor không khớp."""
+    """Bỏ số thứ tự, dấu chấm ở đầu và mọi dấu hai chấm."""
     if not text:
         return text
     text = re.sub(r"^\d{0,2}[\.．]+\s*", "", text)
@@ -86,8 +79,7 @@ def _strip_phieutin_residual_junk(text: str) -> str:
 
 
 def _normalize_phieutin_thoigianbaoquan(text: str) -> str:
-    """Chuẩn hóa hạn bảo quản: nếu có số + 'năm' thì giữ dạng 'N năm', ngược lại
-    (kể cả lỗi chính tả như 'vinh vien', 'vĩnh viên'...) chuẩn hóa thành 'Vĩnh viễn'."""
+    """Chuẩn hoá hạn bảo quản: "N năm" hoặc "Vĩnh viễn"."""
     if not text:
         return text
     match = re.search(r"(\d+)\s*n[ăâa]m", text, re.IGNORECASE)
@@ -97,7 +89,7 @@ def _normalize_phieutin_thoigianbaoquan(text: str) -> str:
 
 
 def _run_detection_and_ocr_phieutin(image_paths, logger, request_id: str = "N/A"):
-    """Detect và OCR phiếu tin — chỉ xử lý trang 1, không tìm SIGNER đa trang."""
+    """Phát hiện vùng và nhận dạng phiếu tin (chỉ trang 1)."""
     img_path = image_paths[0]
     temp_folder_base = os.path.dirname(os.path.dirname(img_path))
     crops_to_ocr = []
@@ -105,7 +97,7 @@ def _run_detection_and_ocr_phieutin(image_paths, logger, request_id: str = "N/A"
     image = cv2.imread(img_path)
     if image is not None:
         detected_objects = detectron_process_phieutin(img_path, request_id)
-        # Giữ 1 detection per label (confidence cao nhất) trước khi crop và ghi file
+        # Mỗi nhãn giữ một vùng có độ tin cậy cao nhất
         best_detections = {}
         for box_info in detected_objects:
             x1, y1, x2, y2, label, confidence_score = box_info
@@ -140,16 +132,15 @@ def _run_detection_and_ocr_phieutin(image_paths, logger, request_id: str = "N/A"
         if raw_results.get(label) and _PHIEUTIN_PREFIX_MAP.get(label):
             raw_results[label] = _strip_phieutin_prefix(raw_results[label], _PHIEUTIN_PREFIX_MAP[label])
 
-    # Xóa số thứ tự + dấu chấm/hai chấm còn sót lại ở đầu (vd: "2.:BC336" -> "BC336")
-    # Áp dụng cho các trường mã/số/ngày tháng, trừ tiêu đề hồ sơ (văn bản tự do)
-    # "hososo" KHÔNG nằm trong set này: format hồ sơ số rất biến thiên (có thể là "01.01"),
-    # nếu áp dụng strip sẽ cắt nhầm phần dữ liệu thật (vd "01.01" -> "01")
+    # Bỏ số thứ tự, dấu chấm/hai chấm ở đầu ("2.:BC336" -> "BC336")
+    # cho trường mã/số/ngày, trừ tiêu đề hồ sơ
+    # không gồm hososo: dạng "01.01" sẽ bị cắt nhầm
     _RESIDUAL_JUNK_FIELDS = {"hopso", "soto", "quanlybienban", "thoigiantailieu", "thoigianbaoquan"}
     for label in _RESIDUAL_JUNK_FIELDS:
         if raw_results.get(label):
             raw_results[label] = _strip_phieutin_residual_junk(raw_results[label])
 
-    # Riêng "key": xóa sạch mọi dấu hai chấm (':' / full-width '：') ở bất kỳ vị trí
+    # Riêng key: bỏ mọi dấu hai chấm
     if raw_results.get("key"):
         raw_results["key"] = raw_results["key"].replace(":", "").replace("：", "").strip()
 
@@ -157,7 +148,7 @@ def _run_detection_and_ocr_phieutin(image_paths, logger, request_id: str = "N/A"
     if raw_results.get("thoigianbaoquan"):
         raw_results["thoigianbaoquan"] = _normalize_phieutin_thoigianbaoquan(raw_results["thoigianbaoquan"])
 
-    # Xóa toàn bộ dấu cách trong các trường số/mã sau khi strip prefix
+    # Bỏ dấu cách trong trường số/mã
     _NO_SPACE_FIELDS = {"hopso", "hososo", "soto", "quanlybienban", "thoigiantailieu"}
     for label in _NO_SPACE_FIELDS:
         if raw_results.get(label):
@@ -176,7 +167,7 @@ def _run_detection_and_ocr_phieutin(image_paths, logger, request_id: str = "N/A"
 
 
 def phieutin_flow(context: dict, logger) -> dict:
-    """Processing logic for phiếu tin documents."""
+    """Luồng phiếu tin."""
     logger.info(f"Executing Phieutin Flow for request {context['request_id']}")
     request_id = context.get("request_id", "N/A")
 

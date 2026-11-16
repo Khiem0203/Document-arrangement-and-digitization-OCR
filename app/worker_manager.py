@@ -1,17 +1,4 @@
-"""
-Worker Manager Module - Flower API Backend
-
-Manages Celery workers through Flower's HTTP API (port 5555).
-Uses Flower for reliable worker control instead of PID-based management.
-
-Flower API endpoints used:
-- GET  /api/workers                                  → List workers & status
-- POST /api/worker/shutdown/{name}                   → Shutdown worker
-- POST /api/worker/pool/restart/{name}               → Restart worker pool
-- POST /api/worker/queue/add-consumer/{name}?queue=  → Resume queue consumption
-- POST /api/worker/queue/cancel-consumer/{name}?queue= → Pause queue consumption
-- GET  /api/queues/length                            → Queue lengths
-"""
+"""Quản lý Celery worker qua API của Flower (cổng 5555)."""
 
 import os
 import subprocess
@@ -24,12 +11,11 @@ import logging
 
 logger = logging.getLogger(__name__)
 
-# Paths
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LOG_DIR = os.path.join(BASE_DIR, "logs")
 STATE_DIR = os.path.join(BASE_DIR, "worker_state")
 
-# Log subdirectory per queue
+# Thư mục nhật ký theo hàng đợi
 _QUEUE_LOG_SUBDIR = {
     "prepare_queue":          "chinhly",
     "webhook_queue":          "chinhly",
@@ -44,15 +30,15 @@ for _subdir in set(_QUEUE_LOG_SUBDIR.values()):
 os.makedirs(LOG_DIR, exist_ok=True)
 os.makedirs(STATE_DIR, exist_ok=True)
 
-# Flower API
+# Flower
 FLOWER_URL = os.getenv("FLOWER_URL", "http://localhost:5555")
-FLOWER_TIMEOUT = 10  # seconds
+FLOWER_TIMEOUT = 10  # giây
 
-# Celery configuration (for starting new workers only)
+# Cấu hình Celery khi khởi động worker mới
 CELERY_BIN = "/path/to/anaconda3/envs/ocr/bin/celery"
 CELERY_APP = "app.celery_app"
 
-# Worker presets
+# Cấu hình worker dựng sẵn
 WORKER_PRESETS = {
     "prepare_queue":          {"num_workers": 4, "concurrency": 2, "description": "Preparation & Routing (CPU/IO-bound)"},
     "process_queue":          {"num_workers": 2, "concurrency": 1, "description": "Processing (GPU-bound)"},
@@ -63,12 +49,10 @@ WORKER_PRESETS = {
 }
 
 
-# ==============================================================================
-# Flower API helpers
-# ==============================================================================
+# Gọi API Flower
 
 def _flower_get(path: str) -> Optional[dict]:
-    """GET request to Flower API."""
+    """GET tới Flower."""
     try:
         resp = httpx.get(f"{FLOWER_URL}{path}", timeout=FLOWER_TIMEOUT)
         resp.raise_for_status()
@@ -79,7 +63,7 @@ def _flower_get(path: str) -> Optional[dict]:
 
 
 def _flower_post(path: str, **kwargs) -> bool:
-    """POST request to Flower API. Returns True on success."""
+    """POST tới Flower, trả True nếu thành công."""
     try:
         resp = httpx.post(f"{FLOWER_URL}{path}", timeout=FLOWER_TIMEOUT, **kwargs)
         resp.raise_for_status()
@@ -90,7 +74,7 @@ def _flower_post(path: str, **kwargs) -> bool:
 
 
 def _get_workers_for_queue(queue_name: str) -> List[str]:
-    """Get list of worker names that consume from a specific queue."""
+    """Danh sách worker nhận một hàng đợi."""
     data = _flower_get("/api/workers?refresh=true")
     if not data:
         return []
@@ -106,12 +90,12 @@ def _get_workers_for_queue(queue_name: str) -> List[str]:
 
 
 def _get_all_workers() -> dict:
-    """Get all workers from Flower."""
+    """Tất cả worker trên Flower."""
     return _flower_get("/api/workers?refresh=true") or {}
 
 
 def _wait_for_worker_online(worker_hostname: str, timeout: int = 30) -> bool:
-    """Wait until a worker appears in Flower's worker list."""
+    """Chờ worker xuất hiện trên Flower."""
     start = time.time()
     while time.time() - start < timeout:
         data = _flower_get("/api/workers")
@@ -123,16 +107,8 @@ def _wait_for_worker_online(worker_hostname: str, timeout: int = 30) -> bool:
     return False
 
 
-# ==============================================================================
-# Core operations
-# ==============================================================================
-
 def start_workers(queue_name: str, num_workers: int, concurrency: int) -> Dict:
-    """
-    Start Celery workers for a specific queue.
-    Uses subprocess (Flower can't start new workers).
-    Verifies workers appear in Flower after starting.
-    """
+    """Khởi động worker cho hàng đợi và chờ worker lên Flower."""
     if num_workers <= 0:
         return {"status": "skipped", "message": f"num_workers={num_workers}", "pids": []}
 
@@ -186,10 +162,7 @@ def start_workers(queue_name: str, num_workers: int, concurrency: int) -> Dict:
 
 
 def stop_workers(queue_name: str) -> Dict:
-    """
-    Stop all workers for a queue via Flower shutdown API.
-    Falls back to SIGTERM if Flower fails.
-    """
+    """Dừng worker của hàng đợi qua Flower, không được thì gửi SIGTERM."""
     workers = _get_workers_for_queue(queue_name)
 
     if not workers:
@@ -221,10 +194,10 @@ def stop_workers(queue_name: str) -> Dict:
 
 
 def restart_workers(queue_name: str, num_workers: int = None, concurrency: int = None) -> Dict:
-    """Restart workers: stop via Flower, then start new ones."""
+    """Dừng rồi khởi động lại worker."""
     stop_result = stop_workers(queue_name)
 
-    # Wait for workers to fully stop
+    # Chờ worker dừng hẳn
     time.sleep(3)
 
     if num_workers is None or concurrency is None:
@@ -247,17 +220,14 @@ def restart_workers(queue_name: str, num_workers: int = None, concurrency: int =
 
 
 def get_worker_status(queue_name: str = None) -> Dict:
-    """
-    Get worker status from Flower API (reliable, real-time).
-    """
+    """Trạng thái worker từ Flower."""
     all_workers = _get_all_workers()
     workers = []
 
     for worker_name, info in all_workers.items():
-        # Determine which queues this worker consumes
         active_queues = [q.get("name", "") for q in (info.get("active_queues") or [])]
 
-        # Filter by queue if requested
+        # Lọc theo hàng đợi nếu có
         if queue_name and queue_name not in active_queues:
             continue
 
@@ -280,19 +250,13 @@ def get_worker_status(queue_name: str = None) -> Dict:
     }
 
 
-# ==============================================================================
-# Pause / Resume via Flower cancel-consumer / add-consumer
-# ==============================================================================
+# Tạm dừng / tiếp tục bằng cancel-consumer / add-consumer của Flower
 
 def pause_queue(queue_name: str) -> Dict:
-    """
-    Pause a queue by removing it from all workers' consumers via Flower.
-    Workers stay alive but stop consuming new tasks from this queue.
-    """
+    """Tạm dừng nhận việc của hàng đợi, worker vẫn chạy."""
     workers = _get_workers_for_queue(queue_name)
 
     if not workers:
-        # Check if there's already a pause state (paused before)
         if _load_pause_state(queue_name):
             return {
                 "status": "already_paused",
@@ -303,14 +267,14 @@ def pause_queue(queue_name: str) -> Dict:
             "message": f"No workers consuming '{queue_name}'"
         }
 
-    # Save state before pausing
+    # Lưu trạng thái trước khi tạm dừng
     if queue_name in WORKER_PRESETS:
         preset = WORKER_PRESETS[queue_name]
         _save_pause_state(queue_name, preset["num_workers"], preset["concurrency"])
     else:
         _save_pause_state(queue_name, len(workers), 1)
 
-    # Cancel consumer on each worker
+    # Huỷ consumer trên từng worker
     paused_workers = []
     failed_workers = []
 
@@ -342,14 +306,12 @@ def pause_queue(queue_name: str) -> Dict:
 
 
 def resume_queue(queue_name: str) -> Dict:
-    """
-    Resume a paused queue by adding it back as consumer on workers via Flower.
-    """
-    # Get all workers (they should still be alive, just not consuming this queue)
+    """Cho worker nhận lại hàng đợi đã tạm dừng."""
+    # Worker vẫn chạy, chỉ không nhận hàng đợi này
     all_workers = _get_all_workers()
 
     if not all_workers:
-        # No workers alive at all - need to start new ones
+        # Không còn worker: khởi động mới
         logger.warning(f"No workers found in Flower, starting new ones for {queue_name}")
         pause_state = _load_pause_state(queue_name)
         if pause_state:
@@ -370,7 +332,7 @@ def resume_queue(queue_name: str) -> Dict:
             "start_result": start_result
         }
 
-    # Check if workers already consume this queue
+    # Worker đã nhận hàng đợi này chưa
     already_consuming = _get_workers_for_queue(queue_name)
     if already_consuming:
         _delete_pause_state(queue_name)
@@ -380,18 +342,15 @@ def resume_queue(queue_name: str) -> Dict:
             "workers": already_consuming
         }
 
-    # Find workers that should consume this queue
-    # Use workers with matching hostname pattern, or any available worker
+    # Chọn worker theo mẫu tên, không có thì dùng mọi worker
     target_workers = []
     for worker_name in all_workers:
         if queue_name in worker_name:
             target_workers.append(worker_name)
 
-    # If no matching workers found, use all workers
     if not target_workers:
         target_workers = list(all_workers.keys())
 
-    # Add consumer on target workers
     resumed_workers = []
     failed_workers = []
 
@@ -424,21 +383,14 @@ def resume_queue(queue_name: str) -> Dict:
 
 
 def force_pause_queue(queue_name: str, terminate_active: bool = True) -> Dict:
-    """
-    Force pause: cancel consumer + revoke reserved tasks + terminate active tasks.
-    With acks_late=True, revoked/terminated tasks return to RabbitMQ automatically.
-
-    Args:
-        queue_name: Queue to force pause
-        terminate_active: If True, also SIGTERM active (running) tasks
-    """
+    """Tạm dừng ngay: huỷ consumer, thu hồi tác vụ đã giữ, dừng tác vụ đang chạy nếu cần."""
     from .celery_app import celery_app
 
-    # Step 1: Cancel consumer (stop fetching new tasks)
+    # 1. Huỷ consumer, ngừng nhận tác vụ mới
     pause_result = pause_queue(queue_name)
     logger.info(f"Force pause step 1 - cancel consumer: {pause_result}")
 
-    # Step 2: Get active/reserved tasks via Celery inspect
+    # 2. Lấy tác vụ đang chạy/đang giữ
     inspect = celery_app.control.inspect()
     active_tasks = inspect.active() or {}
     reserved_tasks = inspect.reserved() or {}
@@ -447,7 +399,7 @@ def force_pause_queue(queue_name: str, terminate_active: bool = True) -> Dict:
     revoked_active = []
     errors = []
 
-    # Step 3: Revoke reserved (prefetched) tasks for this queue
+    # 3. Thu hồi tác vụ đã giữ sẵn
     for worker_name, tasks in reserved_tasks.items():
         if queue_name not in worker_name:
             continue
@@ -463,7 +415,7 @@ def force_pause_queue(queue_name: str, terminate_active: bool = True) -> Dict:
                 errors.append({"task_id": task_id, "error": str(e)})
                 logger.error(f"Failed to revoke reserved task {task_id}: {e}")
 
-    # Step 4: Terminate active (running) tasks if requested
+    # 4. Dừng tác vụ đang chạy nếu được yêu cầu
     if terminate_active:
         for worker_name, tasks in active_tasks.items():
             if queue_name not in worker_name:
@@ -496,14 +448,13 @@ def force_pause_queue(queue_name: str, terminate_active: bool = True) -> Dict:
 
 
 def get_pause_status(queue_name: str) -> Dict:
-    """Check if a queue is paused (no workers consuming it)."""
+    """Hàng đợi có đang tạm dừng không."""
     consumers = _get_workers_for_queue(queue_name)
     pause_state = _load_pause_state(queue_name)
 
-    # Queue is paused if: has pause state AND no consumers
+    # Tạm dừng = có trạng thái tạm dừng và không còn consumer
     is_paused = len(consumers) == 0 and pause_state is not None
 
-    # Get queue length from Flower
     queue_length = 0
     queue_data = _flower_get("/api/queues/length")
     if queue_data and "active_queues" in queue_data:
@@ -523,9 +474,7 @@ def get_pause_status(queue_name: str) -> Dict:
     }
 
 
-# ==============================================================================
-# State persistence (for pause/resume)
-# ==============================================================================
+# Lưu trạng thái tạm dừng/tiếp tục
 
 def _save_pause_state(queue_name: str, num_workers: int, concurrency: int) -> None:
     state_file = os.path.join(STATE_DIR, f"{queue_name}_pause_state.json")
@@ -560,5 +509,5 @@ def _delete_pause_state(queue_name: str) -> None:
 
 
 def get_presets() -> Dict:
-    """Get available worker presets."""
+    """Danh sách cấu hình worker dựng sẵn."""
     return WORKER_PRESETS

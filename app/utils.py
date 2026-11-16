@@ -1,4 +1,3 @@
-# app/utils.py
 import os
 import boto3
 import pdf2image
@@ -21,11 +20,11 @@ logger = logging.getLogger(__name__)
 
 ENABLE_CAPITALIZATION_RULES = os.getenv("ENABLE_CAPITALIZATION_RULES", "true").strip().lower() in ("1", "true", "yes")
 ENABLE_SPELL_FIX = os.getenv("ENABLE_SPELL_FIX", "true").strip().lower() in ("1", "true", "yes")
-# Sửa chính tả bằng model ProtonX (dịch vụ app/spellfix_api.py), chạy trước các quy tắc sửa hiện có
+# ProtonX (app/spellfix_api.py) chạy trước các quy tắc sửa chính tả
 ENABLE_ML_SPELL_FIX = os.getenv("ENABLE_ML_SPELL_FIX", "true").strip().lower() in ("1", "true", "yes")
 SPELLFIX_API_URL = os.getenv("SPELLFIX_API_URL", "http://localhost:8006/spellfix/correct")
 def _env_float(name: str, default: float) -> float:
-    """Đọc số thực từ .env; giá trị sai định dạng thì dùng mặc định thay vì làm hỏng import."""
+    """Đọc số thực từ .env, sai định dạng thì dùng mặc định."""
     try:
         return float(os.getenv(name, default))
     except (TypeError, ValueError):
@@ -72,24 +71,12 @@ def get_template_name(CustomerID, ConfigTemplateID, logger):
 
     except Exception as e:
         logger.error(f"Error loading template name from database: {e}")
-        # Fallback to a default name to prevent total failure
+        # Không đọc được tên mẫu: dùng tên mặc định
         return ""
 
 
-
-# --- UPDATED: S3 Download function with better endpoint parsing ---
 def download_from_s3(s3_url: str, local_path: str, access_key: str, secret_key: str, endpoint: str) -> tuple[str, str]:
-    """
-    Download a file from S3/Minio to a local path using provided credentials.
-    """
-    # pattern = r"^(https?://[\d.]+:\d+)"
-    # base_endpoint = ""
-    # match = re.match(pattern, endpoint)
-    # if match:
-    #     base_endpoint = match.group(0)
-    # else:
-    #     logger.warning(f"Endpoint URL '{endpoint}' does not match expected pattern. Using as-is.")
-    #     base_endpoint = endpoint
+    """Tải tệp từ S3/MinIO về máy."""
 
     try:
         s3_config = {
@@ -127,7 +114,6 @@ def download_from_s3(s3_url: str, local_path: str, access_key: str, secret_key: 
         logger.error(f"Error downloading file from S3: {e}", exc_info=True)
         raise
 
-# --- OTHER UTILS (UNCHANGED) ---
 def convertPDFImage(pdf_file_path: str, output_folder: str) -> list[str]:
     if not os.path.exists(output_folder):
         os.makedirs(output_folder)
@@ -146,9 +132,7 @@ def convertPDFImage(pdf_file_path: str, output_folder: str) -> list[str]:
 
 
 def get_pdf_metadata(pdf_path: str) -> dict:
-    """
-    Extract metadata from a PDF file.
-    """
+    """Đọc thuộc tính tệp PDF."""
     try:
         reader = PdfReader(pdf_path)
         metadata = reader.metadata
@@ -160,12 +144,7 @@ def get_pdf_metadata(pdf_path: str) -> dict:
 
 
 def find_skew(gray, delta=0.2, limit=5):
-    """
-    Tìm góc nghiêng của ảnh bằng projection profile (rất chính xác với nghiêng nhẹ 1-5°)
-    gray: ảnh grayscale
-    delta: bước quét (độ)
-    limit: giới hạn quét +/- độ
-    """
+    """Tìm góc nghiêng bằng projection profile (±limit độ, bước delta)."""
     angles = np.arange(-limit, limit + delta, delta)
     scores = []
 
@@ -180,8 +159,7 @@ def find_skew(gray, delta=0.2, limit=5):
         # tính projection theo hàng
         projection = np.sum(rotated, axis=1)
 
-        # score = độ biến thiên (variance) của histogram
-        # khi ảnh thẳng → histogram sắc nét → variance cao
+        # score = phương sai histogram, ảnh càng thẳng càng cao
         score = np.var(projection)
         scores.append(score)
 
@@ -191,9 +169,7 @@ def find_skew(gray, delta=0.2, limit=5):
 
 
 def deskew(image):
-    """
-    Deskew đơn giản bằng find_skew()
-    """
+    """Chỉnh nghiêng ảnh."""
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     angle = find_skew(gray)
 
@@ -208,7 +184,6 @@ def deskew(image):
     return rotated
 
 def send_webhook_sync(url: str, data: dict):
-    # ... (same as before) ...
     logger.info(f"Sending webhook to {url}")
     max_retries = 3
     for attempt in range(max_retries):
@@ -227,9 +202,8 @@ def send_webhook_sync(url: str, data: dict):
     return False
 
 
-
 def variants(name: str):
-    """Sinh ra các biến thể để kiểm tra."""
+    """Các biến thể tên cơ quan để so khớp."""
     return {
         "origin": name,
         "lower": name.lower(),
@@ -267,18 +241,13 @@ def is_box_in_top_left(x1, y1, x2, y2, image_width, image_height, ratio=0.5):
     return x2 <= region_w and y2 <= region_h
 
 
-
 def detect_and_warp(image_input):
-    """
-    image_input: bytes OR PIL.Image OR OpenCV image (numpy array BGR)
-    Returns: PIL.Image (RGB) của ảnh đã warp
-    """
+    """Tìm đường bao và biến đổi phối cảnh; trả PIL.Image RGB."""
     from io import BytesIO
     import numpy as np
     import cv2
     from PIL import Image
 
-    # Nếu là bytes -> decode
     if isinstance(image_input, (bytes, bytearray)):
         nparr = np.frombuffer(image_input, np.uint8)
         img_cv = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
@@ -290,7 +259,7 @@ def detect_and_warp(image_input):
     else:
         raise ValueError("image_input phải là bytes, PIL.Image, hoặc numpy.ndarray")
 
-    # --- (Tiền xử lý + tìm contour + warp) ---
+    # Tìm đường bao, biến đổi phối cảnh
     gray = cv2.cvtColor(img_cv, cv2.COLOR_BGR2GRAY)
     blur = cv2.GaussianBlur(gray, (5, 5), 0)
     edges = cv2.Canny(blur, 50, 150)
@@ -303,12 +272,11 @@ def detect_and_warp(image_input):
     approx = cv2.approxPolyDP(largest, 0.02 * peri, True)
 
     if len(approx) != 4:
-        # Nếu không tìm được 4 điểm, ta có thể fallback: dùng boundingRect
+        # Không đủ 4 điểm: dùng boundingRect
         x, y, w, h = cv2.boundingRect(largest)
         warped_cv = img_cv[y:y+h, x:x+w]
     else:
         pts = approx.reshape(4, 2).astype("float32")
-        # order points
         s = pts.sum(axis=1)
         diff = np.diff(pts, axis=1)
         rect = np.zeros((4, 2), dtype="float32")
@@ -335,7 +303,7 @@ def detect_and_warp(image_input):
         M = cv2.getPerspectiveTransform(rect, dst)
         warped_cv = cv2.warpPerspective(img_cv, M, (maxWidth, maxHeight))
 
-    # Convert BGR -> RGB PIL.Image
+    # BGR -> RGB PIL.Image
     warped_pil = Image.fromarray(cv2.cvtColor(warped_cv, cv2.COLOR_BGR2RGB))
     return warped_pil
 
@@ -364,26 +332,25 @@ def insert_newline_after_title(text: str) -> str:
 
     title = " ".join(current)
 
-    # vị trí kết thúc title trong text gốc
+    # vị trí cuối tên loại
     pos = text.find(title)
     if pos == -1:
         return text
 
     after_title = pos + len(title)
 
-    # nếu sau title đã là newline → bỏ qua
+    # đã có xuống dòng: bỏ qua
     if after_title < len(text) and text[after_title] == "\n":
         return text
 
-    # nếu sau title là space rồi newline → bỏ qua
+    # khoảng trắng rồi xuống dòng: bỏ qua
     if text[after_title:after_title+2] == " \n":
         return text
 
-    # chèn newline
     return text[:after_title] + "\n" + text[after_title:].lstrip()
 
 
-# ── Từ điển sửa lỗi chính tả + viết hoa ────────────────────────────────────
+# Từ điển chính tả, viết hoa
 import json
 import re as _re
 from pathlib import Path as _Path
@@ -395,12 +362,12 @@ _DVHC_PATH = _SPELLCHECK_DIR / 'dvhc_2021.json'
 _spell_cache: list | None = None
 _spell_mtime: float = 0.0
 
-# ── Log sửa lỗi chính tả: mỗi nguồn sửa một file riêng trong logs/spellfix/ ──
+# Log sửa chính tả: mỗi nguồn một tệp trong logs/spellfix/
 _SPELL_LOG_DIR = _Path(__file__).resolve().parent.parent / 'logs' / 'spellfix'
 
 
 def _change_logger(name: str, prefix: str) -> logging.Logger:
-    """Logger ghi file riêng theo ngày (dùng chung giữa các worker), không lẫn vào log worker."""
+    """Logger ghi tệp riêng theo ngày."""
     lg = logging.getLogger(name)
     if not lg.handlers:
         lg.setLevel(logging.INFO)
@@ -412,7 +379,7 @@ def _change_logger(name: str, prefix: str) -> logging.Logger:
             handler.setFormatter(logging.Formatter('[%(asctime)s] [pid %(process)d] %(levelname)s %(message)s'))
             lg.addHandler(handler)
         except Exception as e:
-            # Không ghi được file log (quyền, đầy đĩa...) thì bỏ log, không được làm hỏng luồng xử lý
+            # Không ghi được log thì bỏ qua
             logger.warning(f"Cannot create spellfix log file {prefix} in {_SPELL_LOG_DIR}: {e}")
             lg.addHandler(logging.NullHandler())
     return lg
@@ -423,7 +390,7 @@ dictionary_log = _change_logger('spellfix.dictionary', 'dictionary_changes')  # 
 
 
 def _task_tag() -> str:
-    """task id của Celery để đối chiếu với log worker; ngoài Celery (API /crop-ocr) ghi 'api'."""
+    """Mã task Celery để đối chiếu log; ngoài Celery ghi 'api'."""
     try:
         from celery import current_task
         if current_task and current_task.request.id:
@@ -434,7 +401,7 @@ def _task_tag() -> str:
 
 
 def _word_changes(before: str, after: str) -> str:
-    """Liệt kê các cụm từ bị đổi, ví dụ: 'hoach'->'hoạch'; 'chưc'->'chức'."""
+    """Liệt kê cụm từ bị đổi ('hoach'->'hoạch')."""
     import difflib
     a, b = before.split(), after.split()
     pairs = [f"{' '.join(a[i1:i2])!r}->{' '.join(b[j1:j2])!r}"
@@ -460,7 +427,7 @@ def _match_word_case(src: str, word: str) -> str:
 
 
 def _match_case(matched: str, correct: str) -> str:
-    """Giữ nguyên kiểu hoa/thường của đoạn khớp (dùng khi tắt luật viết hoa)."""
+    """Giữ kiểu hoa/thường của đoạn khớp."""
     src_words, dst_words = matched.split(), correct.split()
     if len(src_words) == len(dst_words):
         return ' '.join(_match_word_case(s, d) for s, d in zip(src_words, dst_words))
@@ -468,8 +435,7 @@ def _match_case(matched: str, correct: str) -> str:
 
 
 def _make_replacer(correct: str):
-    """Nếu correct có chữ hoa → exact; nếu toàn thường → preserve hoa/thường chữ đầu.
-    Khi tắt luật viết hoa → chỉ sửa dấu, giữ nguyên hoa/thường của đoạn khớp."""
+    """Tạo hàm thay thế giữ kiểu chữ phù hợp."""
     has_upper = any(c.isupper() and c.isalpha() for c in correct)
 
     def _rep(m: _re.Match) -> str:
@@ -516,9 +482,7 @@ def _load_spell_dict() -> list:
     return entries
 
 
-# Trạng thái ProtonX của tiến trình hiện tại: None = chưa kiểm tra, True/False = đã chốt.
-# Kiểm tra một lần lúc khởi động (check_spellfix); đã False thì mọi request đi thẳng luồng quy tắc,
-# không kiểm tra lại. Muốn bật lại sau khi dịch vụ chạy trở lại: khởi động lại worker / API.
+# Trạng thái ProtonX: None chưa kiểm tra; False thì chỉ dùng quy tắc tới khi khởi động lại
 _spellfix_available = None
 
 
@@ -529,7 +493,7 @@ def spellfix_health_url() -> str:
 
 
 def check_spellfix(force: bool = False) -> bool:
-    """Kiểm tra dịch vụ ProtonX một lần và ghi nhớ kết quả cho tiến trình này."""
+    """Kiểm tra ProtonX một lần và ghi nhớ kết quả."""
     global _spellfix_available
     if not ENABLE_ML_SPELL_FIX:
         _spellfix_available = False
@@ -554,7 +518,7 @@ def check_spellfix(force: bool = False) -> bool:
 
 
 def ml_spell_fix(texts: list) -> list:
-    """Gửi danh sách text tới dịch vụ ProtonX; dịch vụ không chạy hoặc lỗi thì trả nguyên văn bản."""
+    """Sửa chính tả bằng ProtonX; lỗi thì trả nguyên văn bản."""
     global _spellfix_available
     if not texts or not check_spellfix():
         return texts
@@ -591,11 +555,8 @@ def fix_spelling(text: str, label: str = "") -> str:
     return fix_place_names(text)
 
 
-# ── Sửa chính tả địa danh (tỉnh / huyện / xã) theo danh mục ĐVHC ───────────
-# So khớp theo "khung" (bỏ dấu, đ→d) sau từ khóa đơn vị hành chính, nên sửa được
-# lỗi OCR về dấu thanh, e/ê, o/ô/ơ, a/ă/â, u/ư, d/đ; l/n được thử ở bước dự phòng.
-# Khi nhiều địa danh trùng khung → ưu tiên địa danh thuộc tỉnh/huyện đã nhận diện
-# trong cùng văn bản, sau đó chọn địa danh gần nhất (edit distance); hòa thì bỏ qua.
+# Sửa địa danh theo danh mục ĐVHC: so khớp bỏ dấu sau từ khoá đơn vị hành chính;
+# trùng nhiều tên: ưu tiên cùng tỉnh/huyện trong văn bản, rồi khoảng cách sửa nhỏ nhất
 
 _UNIT_LEVELS = {
     'tỉnh': ('P',), 'thành phố': ('P', 'D'), 'tp': ('P', 'D'),
@@ -618,7 +579,7 @@ _dvhc_index: dict | None = None
 
 
 def _tone_key(s: str) -> str:
-    """Chuẩn hóa NFC + lowercase + bỏ dấu kiểu cũ (hoà → hòa) để so sánh."""
+    """Chuẩn hoá để so khớp: NFC, chữ thường, dấu kiểu mới."""
     s = unicodedata.normalize('NFC', s).lower()
 
     def _shift(m: _re.Match) -> str:
@@ -650,14 +611,14 @@ def _edit_distance(a: str, b: str) -> int:
 
 
 def _load_dvhc_index() -> dict:
-    """{(level, skeleton): [(name, province, district, level)]} + bản fold l/n."""
+    """Nạp chỉ mục danh mục ĐVHC."""
     global _dvhc_index
     if _dvhc_index is not None:
         return _dvhc_index
     exact, folded = {}, {}
 
     def _add(level, name, prov, dist):
-        if len(name.split()) < 2:  # tên 1 âm tiết quá dễ trùng từ thường (vd. "xã hội")
+        if len(name.split()) < 2:  # tên 1 âm tiết dễ trùng từ thường ("xã hội")
             return
         entry = (name, prov, dist, level)
         exact.setdefault((level, _skeleton(name)), []).append(entry)
@@ -714,7 +675,7 @@ def _place_case(observed: str, name: str) -> str:
 
 
 def fix_place_names(text: str) -> str:
-    """Sửa lỗi OCR cho tên tỉnh/huyện/xã đứng sau từ khóa đơn vị hành chính."""
+    """Sửa tên tỉnh/huyện/xã sau từ khoá đơn vị hành chính."""
     if not text or not ENABLE_SPELL_FIX:
         return text
     found = []  # (level, start, end, observed, candidates)
@@ -734,7 +695,7 @@ def fix_place_names(text: str) -> str:
                 found.append((start, end, text[start:end], cands))
                 break
 
-    # Giải quyết tỉnh trước, rồi huyện, rồi xã — dùng cấp trên làm ngữ cảnh.
+    # Xét tỉnh, rồi huyện, rồi xã
     provinces, districts, picks = set(), set(), {}
     for rank in ('P', 'D', 'W'):
         for item in found:
@@ -755,7 +716,7 @@ def fix_place_names(text: str) -> str:
     return text
 
 
-# ── Chuẩn hóa viết tắt ──────────────────────────────────────────────────────
+# Chuẩn hoá viết tắt
 
 _ABBREV_PATTERNS = [
     (_re.compile(r'Hội\s+đồng\s+nhân\s+dân', _re.IGNORECASE | _re.UNICODE), 'HĐND'),
@@ -775,7 +736,7 @@ def normalize_abbrevs(text: str) -> str:
 
 
 def sentence_case(text: str) -> str:
-    """Lowercase toàn bộ rồi viết hoa chữ cái đầu tiên."""
+    """Viết thường, hoa chữ đầu."""
     if not text or not ENABLE_CAPITALIZATION_RULES:
         return text
     s = text.lower()
@@ -793,17 +754,116 @@ def _title_vn(s: str) -> str:
     return ' '.join(w[0].upper() + w[1:] if w else w for w in words)
 
 
+_ADMIN_KEYWORD_RE = _re.compile(
+    r'(?<!\w)(thành phố|thị xã|thị trấn|thôn|xóm|xã|phường|quận|huyện|tỉnh)(?!\w)',
+    _re.IGNORECASE | _re.UNICODE,
+)
+# Gặp các từ này thì dừng viết hoa
+_NOT_PLACE_WORDS = {
+    'từ', 'đến', 'tới', 'năm', 'tháng', 'ngày', 'quý', 'về', 'và', 'hoặc', 'của', 'các', 'những', 'trong',
+    'theo', 'tại', 'với', 'cho', 'để', 'trên', 'dưới', 'số', 'đã', 'đang', 'sẽ', 'là', 'có', 'không', 'này',
+    'đó', 'kia', 'nói', 'khác', 'trực', 'thuộc', 'nhiệm', 'kỳ', 'giai', 'đoạn', 'v/v', 'vv', 'hội',
+}
+_MAX_FALLBACK_NAME_WORDS = 2
+
+
+def _cap_word(w: str) -> str:
+    return w[:1].upper() + w[1:]
+
+
 def capitalize_after_admin_units(text: str) -> str:
+    """Viết hoa tên địa danh sau từ khoá đơn vị hành chính."""
     if not text or not ENABLE_CAPITALIZATION_RULES:
         return text
-    def _cap(m: _re.Match) -> str:
-        unit = m.group(1)
-        name = m.group(2).strip()
-        return unit + ' ' + _title_vn(name)
-    return _ADMIN_UNIT_RE.sub(_cap, text)
+    spans_to_cap = []   # (start, end) của từng từ cần viết hoa
+    for m in _ADMIN_KEYWORD_RE.finditer(text):
+        unit = m.group(1).lower()
+        words, pos = [], m.end()
+        while len(words) < _MAX_NAME_WORDS:
+            w = _NAME_WORD_RE.match(text, pos)
+            if not w:
+                break
+            words.append(w.span(1))
+            pos = w.end()
+        if words and text[words[0][0]:words[0][1]].lower() in ('ủy', 'uỷ'):   # tỉnh ủy / huyện ủy X
+            words = words[1:]
+        if not words:
+            continue
+        # 1. Khớp danh mục ĐVHC (tên dài trước)
+        levels = _UNIT_LEVELS.get(unit)
+        n_name = 0
+        if levels:
+            for k in range(len(words), 1, -1):
+                if _place_candidates(levels, text[words[0][0]:words[k - 1][1]]):
+                    n_name = k
+                    break
+        # 2. Ngoài danh mục: tối đa 2 từ, dừng ở số/từ chức năng
+        if not n_name:
+            for s, e in words[:_MAX_FALLBACK_NAME_WORDS]:
+                token = text[s:e]
+                if token.lower() in _NOT_PLACE_WORDS or token.isdigit():
+                    break
+                n_name += 1
+        spans_to_cap.extend(words[:n_name])
+    if not spans_to_cap:
+        return text
+    out, last = [], 0
+    for s, e in sorted(set(spans_to_cap)):
+        out.append(text[last:s])
+        out.append(_cap_word(text[s:e]))
+        last = e
+    out.append(text[last:])
+    return ''.join(out)
 
 
-# ── chuan_hoa_tac_gia — port từ SQL ─────────────────────────────────────────
+# Trích yếu in hoa -> chữ thường
+_SUMMARY_KEEP_UPPER = {
+    'ubnd', 'hđnd', 'mttq', 'đcsvn', 'bch', 'tw', 'ttxvn', 'bhxh', 'bhyt', 'thpt', 'thcs', 'gdđt', 'gd&đt',
+    'khcn', 'lđtbxh', 'lđ-tb&xh', 'ubmttq', 'đtn', 'tncs', 'hcm', 'qđ', 'nq', 'ct', 'tb', 'bc', 'kh',
+}
+_VN_VOWELS = set('aeiouy')
+_ROMAN_RE = _re.compile(r'^[IVXLCDM]+$')
+_ROMAN_PREFIX = {'thứ', 'khóa', 'khoá', 'lần', 'kỳ', 'phần', 'chương', 'mục', 'đại', 'hội'}
+
+
+def _is_abbreviation(token: str) -> bool:
+    """Từ cần giữ in hoa: viết tắt, mã, số hiệu."""
+    core = token.strip('.,;:()[]"\'“”')
+    if not core:
+        return False
+    if any(c.isdigit() for c in core) or any(c in core[1:-1] for c in '-/.&'):
+        return True
+    low = core.lower()
+    if low in _SUMMARY_KEEP_UPPER or low in _ABBR:
+        return True
+    base = unicodedata.normalize('NFD', low.replace('đ', 'd'))
+    return not any(c in _VN_VOWELS for c in base if unicodedata.category(c) != 'Mn')
+
+
+def normalize_summary_case(text: str, label: str = 'VV') -> str:
+    """Trích yếu in hoa -> chữ thường, giữ viết tắt, số hiệu, số La Mã."""
+    if not text or not ENABLE_CAPITALIZATION_RULES:
+        return text
+    letters = [c for c in text if c.isalpha()]
+    words = [w for w in text.split() if any(c.isalpha() for c in w)]
+    if len(words) < 2 or sum(c.isupper() for c in letters) / max(len(letters), 1) < 0.6:
+        return text
+    out, prev = [], ''
+    for w in text.split():
+        core = w.strip('.,;:()[]"\'“”')
+        is_caps = core and all(c.isupper() for c in core if c.isalpha()) and any(c.isalpha() for c in core)
+        if core.lower() == 'v/v':
+            w = w.replace(core, 'v/v')
+        elif _ROMAN_RE.match(core) and prev in _ROMAN_PREFIX:     # lần thứ XII, khóa VII
+            pass
+        elif is_caps and not _is_abbreviation(w):                 # chỉ hạ từ in hoa
+            w = w.lower()
+        out.append(w)
+        prev = core.lower()
+    return capitalize_after_admin_units(fix_spelling(' '.join(out), label=label))
+
+
+# Chuẩn hoá tác giả (chuyển từ SQL)
 _GEO   = {'tỉnh','thành phố','tp','quận','huyện','thị xã','thị trấn','xã','phường','thôn'}
 _PHR   = {'sở','phòng','ban','chi cục','cục','tổng cục','vụ','viện','trung tâm',
           'văn phòng','trường','bệnh viện','công ty','tập đoàn','chi nhánh','đội',
@@ -874,7 +934,7 @@ def _vn_ten_rieng(s: str) -> str:
 
 
 def chuan_hoa_tac_gia(text: str) -> str:
-    """Chuẩn hóa tên tác giả / cơ quan ban hành — port từ SQL chuan_hoa_tac_gia."""
+    """Chuẩn hoá tên tác giả, cơ quan ban hành."""
     if not text or not ENABLE_CAPITALIZATION_RULES:
         return text
     s = _re.sub(r'\s+', ' ', text.replace('\n', ' ')).strip()

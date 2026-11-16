@@ -1,5 +1,4 @@
 from fastapi import FastAPI, UploadFile, File, HTTPException
-# Note: detectron_process is defined below in this file, not imported
 from detectron2.config import get_cfg
 from detectron2.engine import DefaultPredictor
 from detectron2 import model_zoo
@@ -18,10 +17,7 @@ class ImageDetect(BaseModel):
 app=FastAPI()
 thing_classes = ["hopso", "hososo", "key", "quanlybienban", "soto", "thoigianbaoquan", "thoigiantailieu", "tieudehoso"]
 def get_detectron_predictor():
-    """
-    Initializes and returns a singleton Detectron2 predictor instance.
-    This function ensures the model is loaded only once per worker process.
-    """
+    """Nạp mô hình Detectron2 phiếu tin một lần."""
     global _predictor
     if _predictor is None:
         cfg = get_cfg()
@@ -36,11 +32,7 @@ def get_detectron_predictor():
     return _predictor
 
 def detectron_process(image_base64, image_path) -> list:
-    """
-    Processes an image using the lazily-initialized Detectron2 predictor.
-    MUST match the original detectron.py logic exactly!
-    """
-    # Decode image from base64
+    """Phát hiện vùng phiếu tin trên ảnh."""
     img_binary = base64.b64decode(image_base64)
     nparr = np.frombuffer(img_binary, np.uint8)
     img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
@@ -49,14 +41,11 @@ def detectron_process(image_base64, image_path) -> list:
         print(f"[Skipped] Cannot decode image from base64")
         return []
 
-    # Get predictor (singleton)
     predictor = get_detectron_predictor()
 
-    # Run inference
     outputs = predictor(img)
     instances = outputs["instances"]
 
-    # Build result list - EXACTLY like detectron.py original
     result = []
     for box, label, confidence_score in zip(
         instances.pred_boxes.tensor.cpu().numpy(),
@@ -65,8 +54,7 @@ def detectron_process(image_base64, image_path) -> list:
     ):
         x1, y1, x2, y2 = box
         class_name = MetadataCatalog.get("phieutin_model_metadata").thing_classes[label]
-        # Return format: [x1, y1, x2, y2, class_name, confidence_score]
-        # NO extra labels like "MAIN/COPY", "NUMBERPAGE", "SECURITY" (those are handled in flows.py)
+        # Mỗi vùng: [x1, y1, x2, y2, class_name, confidence_score]
         result.append([int(x1), int(y1), int(x2), int(y2), class_name, float(confidence_score)])
 
     return result

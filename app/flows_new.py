@@ -9,9 +9,9 @@ import asyncio
 import httpx
 from celery.utils.log import get_task_logger
 celery_logger = get_task_logger(__name__)
-from .utils import convertPDFImage, variants, process_text, is_box_in_top_left, normalize_abbrevs, capitalize_after_admin_units, chuan_hoa_tac_gia, sentence_case, fix_spelling, fix_place_names, ml_spell_fix, SPELLFIX_LABELS, log_protonx_change
+from .utils import convertPDFImage, variants, process_text, is_box_in_top_left, normalize_abbrevs, capitalize_after_admin_units, chuan_hoa_tac_gia, sentence_case, fix_spelling, fix_place_names, ml_spell_fix, SPELLFIX_LABELS, log_protonx_change, normalize_summary_case
 from .vision_service import call_vllm, call_vllm_async, call_vllm_base64, encode_image_to_base64_resize
-from .get_config_schema import get_fields, extract_date_format, get_fields_by_name
+from .get_config_schema import get_fields, extract_date_format, get_fields_by_name, join_tlvty
 from .detect_color import detect_colors_in_image
 import base64
 
@@ -19,23 +19,20 @@ import base64
 from dotenv import load_dotenv
 load_dotenv()
 
-# Detectron2 classes - same as in detectron.py
+# Các lớp vùng của mô hình Detectron2 văn bản
 thing_classes = ["BLANK","CHUCVU", "DATE", "IMAGE", "NO", "ORG", "PHULUC", "RECEIVE", "SAOY", "SENDTO", "SIGNER", "TABLE", "TEXT", "THELOAI", "VV"]
 
-# Detectron2 API configuration
 DETECTRON2_API_URL = os.getenv("DETECTRON2_API_URL", "http://localhost:8003/detectron2/detect")
-# Biến bật/tắt tính năng dò tìm chữ ký ở các trang sau (True: Bật, False: Tắt)
+# Bật/tắt dò chữ ký ở các trang sau
 ENABLE_SIGNER_SEARCH = True
 
 async def detectron_process_async(image_path: str, request_id: str = "N/A", client: httpx.AsyncClient = None) -> list:
-    """Async version of detectron_process to enable parallel scanning."""
+    """Gọi dịch vụ Detectron2 (bất đồng bộ)."""
     try:
-        # Read and encode image (blocking operation, but OK for small images)
         with open(image_path, 'rb') as img_file:
             img_data = img_file.read()
             img_base64 = base64.b64encode(img_data).decode('utf-8')
 
-        # Use provided client or create a temporary one
         close_client = False
         if client is None:
             client = httpx.AsyncClient(timeout=300.0)
@@ -60,17 +57,12 @@ async def detectron_process_async(image_path: str, request_id: str = "N/A", clie
         return []
 
 def detectron_process(image_path: str, request_id: str = "N/A") -> list:
-    """
-    Call Detectron2 microservice API instead of loading model locally.
-    This allows multiple workers to share a single model instance.
-    """
+    """Gọi dịch vụ Detectron2 dùng chung."""
     try:
-        # Read and encode image
         with open(image_path, 'rb') as img_file:
             img_data = img_file.read()
             img_base64 = base64.b64encode(img_data).decode('utf-8')
 
-        # Call Detectron2 API
         response = httpx.post(
             DETECTRON2_API_URL,
             json={
@@ -80,19 +72,16 @@ def detectron_process(image_path: str, request_id: str = "N/A") -> list:
             timeout=300.0
         )
         response.raise_for_status()
-        # Parse response
         result = response.json()
         detections = result.get("detections", [])
 
-        # API returns same format as original detectron_process:
-        # [x1, y1, x2, y2, class_name, confidence_score] (6 elements)
+        # Mỗi vùng: [x1, y1, x2, y2, class_name, confidence_score]
         return detections
     except Exception as e:
         celery_logger.error(f"Detectron2 API call failed for {image_path}: {e}")
         return []
 
 
-# This prompt mapping was in tasks.py, but it's used by the government flow logic.
 PROMPT_MAPPING = {
     "NO": '<image>\nNhận diện TEXT trong ảnh. Chỉ trả ra TEXT nhận diện được, không trả ra gì thêm.',
     "DATE": '<image>\nNhận diện và trích xuất TEXT trong ảnh. Trả ra TEXT, không trả ra gì thêm. Nếu không có TEXT thì trả về chuỗi rỗng "".',
@@ -129,11 +118,7 @@ def clean_text(text):
 
 
 def _crop_numberpage(image, out_path: str) -> str:
-    """Cắt vùng tờ số viết tay (góc trên bên phải trang 1) và làm rõ nét bút chì mờ.
-
-    Chỉ lấy 20% bên phải để loại phần lớn quốc hiệu in đậm, phóng to 4 lần vì số tờ
-    chỉ cao ~15-20px ở 100 DPI, rồi tăng tương phản (CLAHE) trên ảnh xám.
-    """
+    """Cắt vùng trang số góc trên phải trang 1, phóng to 4 lần, tăng tương phản (CLAHE)."""
     img_h, img_w = image.shape[:2]
     crop = image[0:img_h // 12, int(img_w * 0.8):img_w]
     crop = cv2.resize(crop, None, fx=4, fy=4, interpolation=cv2.INTER_CUBIC)
@@ -144,10 +129,7 @@ def _crop_numberpage(image, out_path: str) -> str:
 
 
 def _apply_ml_spell_fix(crops, texts, logger):
-    """Bước ProtonX: sửa text OCR của các nhãn trong SPELLFIX_LABELS trước khi áp quy tắc sửa hiện có.
-
-    Mọi lỗi trong bước này đều bị chặn tại đây: trả nguyên text OCR để luồng quy tắc chạy tiếp.
-    """
+    """Sửa chính tả bằng ProtonX trước các quy tắc; lỗi thì giữ nguyên text."""
     try:
         idx = [i for i, (c, t) in enumerate(zip(crops, texts)) if t and c.get("label") in SPELLFIX_LABELS]
         if not idx:
@@ -166,9 +148,7 @@ def _apply_ml_spell_fix(crops, texts, logger):
 
 
 def _ocr_cropped_image_processing(image_base64, logger):
-    """
-    A helper function to process cropped images for OCR.
-    """
+    """Nhận dạng ảnh vùng chọn (crop-ocr)."""
     prompt= '<image>\nNhận diện toàn bộ TEXT trong ảnh. Trả ra TEXT nhận diện được, không trả ra gì thêm'
     try:
         result = call_vllm_base64(prompt, image_base64=image_base64, max_tokens=1300)
@@ -188,14 +168,14 @@ def _ocr_cropped_image_processing(image_base64, logger):
     return result
 
 def _run_detection_and_ocr(image_paths, logger, request_id: str = "N/A"):
-    """A helper function to run the common detection and OCR logic."""
+    """Phát hiện vùng và nhận dạng văn bản chính quyền."""
     num_pages = len(image_paths)
     signer_status = False
     crops_to_ocr = []
     header_fields_found = set()
-    temp_folder_base = os.path.dirname(os.path.dirname(image_paths[0])) # e.g., ./temp_processing/{id}
+    temp_folder_base = os.path.dirname(os.path.dirname(image_paths[0]))
 
-    # Logic cải tiến: Ưu tiên trang 1 trước (Head + Header info)
+    # Xét trang 1 trước
     page_1_idx = 0
     img_path_1 = image_paths[page_1_idx]
     page_num = 1
@@ -233,9 +213,9 @@ def _run_detection_and_ocr(image_paths, logger, request_id: str = "N/A"):
                 crops_to_ocr.append({"label": label, "crop_path": crop_path, "confidence": confidence_score})
                 header_fields_found.add(label)
 
-    # 2. XỬ LÝ DÒ TÌM ĐA TRANG (Chỉ chạy khi ENABLE_SIGNER_SEARCH = True)
+    # Dò chữ ký ở các trang sau
     if ENABLE_SIGNER_SEARCH and not signer_status:
-        # XỬ LÝ SONG SONG NẾU > 10 TRANG
+        # Trên 10 trang: dò song song từ hai đầu
         if num_pages > 10:
             logger.info(f"Document has {num_pages} pages (>10) -> Enabling Parallel Head-Tail search...")
             mid = (num_pages + 1) // 2 
@@ -277,7 +257,7 @@ def _run_detection_and_ocr(image_paths, logger, request_id: str = "N/A"):
             
             asyncio.run(run_parallel())
 
-        # XỬ LÝ TUẦN TỰ NẾU <= 10 TRANG 
+        # Từ 10 trang trở xuống: dò tuần tự
         else:
             check_order = []
             if num_pages > 1: check_order.append(num_pages - 1)
@@ -310,16 +290,14 @@ def _run_detection_and_ocr(image_paths, logger, request_id: str = "N/A"):
     elif not signer_status:
         logger.info("SIGNER multi-page search is DISABLED. Finishing after page 1.")
 
-    # Final logic for page reporting
     if signer_status:
         try:
-            # Find the actual signer page from crops
             signer_crop = next((c for c in crops_to_ocr if c["label"] == "SIGNER"), None)
             if signer_crop and "page" in signer_crop:
                 page_num = signer_crop["page"]
         except Exception: pass
 
-    # Trang số (tờ số viết tay trong hồ sơ): góc trên bên phải trang 1
+    # Trang số viết tay: góc trên phải trang 1
     image_first = cv2.imread(img_path_1)
     if image_first is not None:
         crop_path_number = _crop_numberpage(image_first, os.path.join(temp_folder_base, "numberpage.jpg"))
@@ -327,7 +305,6 @@ def _run_detection_and_ocr(image_paths, logger, request_id: str = "N/A"):
     else:
         logger.warning(f"Could not load first page image for NUMBERPAGE crop: {img_path_1}")
 
-    # Perform Concurrent OCR
     async def run_async_ocr():
         async with httpx.AsyncClient() as client:
             tasks = [call_vllm_async(client, PROMPT_MAPPING.get(c["label"], "DEFAULT"), c["crop_path"]) for c in crops_to_ocr]
@@ -335,9 +312,8 @@ def _run_detection_and_ocr(image_paths, logger, request_id: str = "N/A"):
     ocr_texts = asyncio.run(run_async_ocr())
     ocr_texts = _apply_ml_spell_fix(crops_to_ocr, ocr_texts, logger)
 
-    # Aggregate results
     final_ocr = defaultdict(list)
-    label_confidences = defaultdict(list)  # Changed: track confidences for each label
+    label_confidences = defaultdict(list)  # độ tin cậy theo nhãn
     _ABBREV_LABELS = {"ORG", "VV", "SENDTO", "THELOAI"}
     for crop, text in zip(crops_to_ocr, ocr_texts):
         if text:
@@ -346,16 +322,16 @@ def _run_detection_and_ocr(image_paths, logger, request_id: str = "N/A"):
             if label == 'ORG':
                 text = chuan_hoa_tac_gia(fix_place_names(text))
             elif label == 'VV':
-                text = text.replace("\n", " ").strip()
+                text = normalize_summary_case(text.replace("\n", " ").strip())
             elif label == 'THELOAI':
                 text = normalize_abbrevs(fix_spelling(sentence_case(text), label=label))
             elif label in _ABBREV_LABELS:
                 text = capitalize_after_admin_units(normalize_abbrevs(fix_place_names(text)))
             final_ocr[label].append(text)
-            label_confidences[label].append(crop.get("confidence", 0.0))  # Changed: store confidence
+            label_confidences[label].append(crop.get("confidence", 0.0))
 
     OCR_RESULTS = {key: ", ".join(values) for key, values in final_ocr.items()}
-    # Changed: Add confidence scores (use max confidence for each label)
+    # Độ tin cậy mỗi nhãn = giá trị lớn nhất
     OCR_RESULTS["_confidences"] = {key: max(scores) * 100 if scores else 0 for key, scores in label_confidences.items()}
     OCR_RESULTS["Page"] = page_num
     raw_number_page = next((t for c, t in zip(crops_to_ocr, ocr_texts) if c["label"] == "NUMBERPAGE"), None)
@@ -363,7 +339,7 @@ def _run_detection_and_ocr(image_paths, logger, request_id: str = "N/A"):
     OCR_RESULTS["NUMBERPAGE"] = number_page if number_page.isdigit() and int(number_page) != 0 else ""
     logger.info(f"NUMBERPAGE raw vLLM output: {raw_number_page!r} -> TS: {OCR_RESULTS['NUMBERPAGE']!r}")
 
-    # --- Post-process: strip THELOAI prefix khỏi VV (case-insensitive) ---
+    # Bỏ tên loại lặp ở đầu trích yếu
     if "THELOAI" in OCR_RESULTS:
         theloai_val = OCR_RESULTS.get("THELOAI", "")
         vv_val = OCR_RESULTS.get("VV", "")
@@ -392,17 +368,31 @@ def _run_detection_and_ocr(image_paths, logger, request_id: str = "N/A"):
     return OCR_RESULTS
 
 
+def _classify_copy_by_signer(crop_path: str, logger) -> str:
+    """Hình thức bản theo màu chữ ký: xanh -> bản gốc, đỏ -> bản chính, còn lại -> bản photo."""
+    color = detect_colors_in_image(crop_path)
+    logger.info(f"Detected colors in SIGNER crop: {color}")
+    if color.get("Blue"):
+        copy_type = "bản gốc"
+    elif color.get("Red"):
+        copy_type = "bản chính"
+    else:
+        copy_type = "bản photo"
+    logger.info(f"Signer confidence type set to: {copy_type}")
+    return copy_type
+
 
 def _run_detection_and_ocr_chinhly(image_paths, logger, request_id: str = "N/A"):
-    """A helper function to run the common detection and OCR logic."""
+    """Phát hiện vùng và nhận dạng văn bản chỉnh lý."""
     num_pages = len(image_paths)
     signer_status = False
     crops_to_ocr = []
     header_fields_found = set()
     temp_folder_base = os.path.dirname(os.path.dirname(image_paths[0]))
-    confidence_type = "bản chính"
+    # Không tìm thấy SIGNER ở trang nào -> giữ "bản dự thảo"
+    confidence_type = "bản dự thảo"
     global page_num
-    # Logic cải tiến: Ưu tiên trang 1 trước
+    # Xét trang 1 trước
     page_1_idx = 0
     img_path_1 = image_paths[page_1_idx]
     page_num = 1
@@ -426,13 +416,7 @@ def _run_detection_and_ocr_chinhly(image_paths, logger, request_id: str = "N/A")
                 else:
                     cv2.imwrite(crop_path, crop_img)
                     crops_to_ocr.append({"label": label, "crop_path": crop_path, "confidence": confidence_score})
-                    color= detect_colors_in_image(crop_path)
-                    logger.info(f"Detected colors in SIGNER crop: {color}")
-                    if color.get("Red") == False and color.get("Blue") == False:
-                        confidence_type = "bản sao"
-                    else:
-                        confidence_type = "bản chính"
-                    logger.info(f"Signer confidence type set to: {confidence_type}")
+                    confidence_type = _classify_copy_by_signer(crop_path, logger)
                     signer_status = True
                     logger.info("Found SIGNER on page 1")
             elif label not in header_fields_found:
@@ -440,9 +424,9 @@ def _run_detection_and_ocr_chinhly(image_paths, logger, request_id: str = "N/A")
                 crops_to_ocr.append({"label": label, "crop_path": crop_path, "confidence": confidence_score})
                 header_fields_found.add(label)
 
-    # 2. XỬ LÝ DÒ TÌM ĐA TRANG (Chỉ chạy khi ENABLE_SIGNER_SEARCH = True)
+    # Dò chữ ký ở các trang sau
     if ENABLE_SIGNER_SEARCH and not signer_status:
-        # XỬ LÝ SONG SONG NẾU > 10 TRANG 
+        # Trên 10 trang: dò song song từ hai đầu
         if num_pages > 10:
             logger.info(f"Chỉnh lý: {num_pages} trang -> Enabling Parallel search...")
             mid = (num_pages + 1) // 2
@@ -465,13 +449,7 @@ def _run_detection_and_ocr_chinhly(image_paths, logger, request_id: str = "N/A")
                                 c_path = os.path.join(temp_folder_base, f"page_{p_num}_crop_SIGNER_{x1}.jpg")
                                 cv2.imwrite(c_path, img[y1:y2, x1:x2])
                                 crops_to_ocr.append({"label": lbl, "crop_path": c_path, "confidence": conf, "page": p_num})
-                                color= detect_colors_in_image(c_path)
-                                logger.info(f"Detected colors in SIGNER crop: {color}")
-                                if color.get("Red") == False and color.get("Blue") == False:
-                                    confidence_type = "bản sao"
-                                else:
-                                    confidence_type = "bản chính"
-                                logger.info(f"Signer confidence type set to: {confidence_type}")
+                                confidence_type = _classify_copy_by_signer(c_path, logger)
                                 signer_status = True
                                 logger.info(f"[{name}] Found SIGNER at page {p_num} (Chinh ly)")
                                 return
@@ -480,7 +458,7 @@ def _run_detection_and_ocr_chinhly(image_paths, logger, request_id: str = "N/A")
                 await asyncio.gather(search_in_range(range_forward, "Forward"), search_in_range(range_backward, "Backward"))
             asyncio.run(run_parallel())
 
-        # XỬ LÝ TUẦN TỰ NẾU <= 10 TRANG 
+        # Từ 10 trang trở xuống: dò tuần tự
         elif not signer_status:
             check_order = []
             if num_pages > 1: check_order.append(num_pages - 1)
@@ -497,13 +475,7 @@ def _run_detection_and_ocr_chinhly(image_paths, logger, request_id: str = "N/A")
                         crop_path = os.path.join(temp_folder_base, f"page_{page_num}_crop_SIGNER_{x1}.jpg")
                         cv2.imwrite(crop_path, image[y1:y2, x1:x2])
                         crops_to_ocr.append({"label": label, "crop_path": crop_path, "confidence": confidence_score})
-                        color= detect_colors_in_image(crop_path)
-                        logger.info(f"Detected colors in SIGNER crop: {color}")
-                        if color.get("Red") == False and color.get("Blue") == False:
-                            confidence_type = "bản sao"
-                        else:
-                            confidence_type = "bản chính"
-                        logger.info(f"Signer confidence type set to: {confidence_type}")
+                        confidence_type = _classify_copy_by_signer(crop_path, logger)
                         signer_status = True
                         break
     elif not signer_status:
@@ -529,7 +501,6 @@ def _run_detection_and_ocr_chinhly(image_paths, logger, request_id: str = "N/A")
         crops_to_ocr.append({"label": "NO", "crop_path": crop_path_security, "confidence": 1.0})
         PROMPT_MAPPING_CHINHLY["NO"] = '<image>\nTrích xuất Số văn bản trong ảnh trên. Nếu không có số văn bản thì trả về chuỗi rỗng "".'
     logger.info(f"Label và đường dẫn: {crops_to_ocr}")
-    # Perform Concurrent OCR
     async def run_async_ocr():
         async with httpx.AsyncClient() as client:
             tasks = [call_vllm_async(client, PROMPT_MAPPING_CHINHLY.get(c["label"], "DEFAULT"), c["crop_path"]) for c in crops_to_ocr]
@@ -538,7 +509,7 @@ def _run_detection_and_ocr_chinhly(image_paths, logger, request_id: str = "N/A")
     celery_logger.info(f"Kết quả OCR trước xử lý: {ocr_texts}")
     ocr_texts = _apply_ml_spell_fix(crops_to_ocr, ocr_texts, logger)
     final_ocr = defaultdict(list)
-    label_confidences = defaultdict(list)  # Changed: track confidences for each label
+    label_confidences = defaultdict(list)  # độ tin cậy theo nhãn
 
     _ABBREV_LABELS = {"ORG", "VV", "SENDTO", "THELOAI"}
     for crop, text in zip(crops_to_ocr, ocr_texts):
@@ -567,7 +538,7 @@ def _run_detection_and_ocr_chinhly(image_paths, logger, request_id: str = "N/A")
             if label == 'ORG':
                 text = chuan_hoa_tac_gia(fix_place_names(text))
             elif label == 'VV':
-                text = text.replace("\n", " ").strip()
+                text = normalize_summary_case(text.replace("\n", " ").strip())
             elif label == 'THELOAI':
                 text = normalize_abbrevs(fix_spelling(sentence_case(text), label=label))
             elif label in _ABBREV_LABELS:
@@ -576,14 +547,13 @@ def _run_detection_and_ocr_chinhly(image_paths, logger, request_id: str = "N/A")
             label_confidences[label].append(crop.get("confidence", 0.0))
     final_ocr["DOMAT"].append(confidence_type)
     celery_logger.info(f"Kết quả OCR sau xử lý: {final_ocr}")
-    # OCR_RESULTS={key: ", ".join(values) for key, values in final_ocr.items()}
 
     OCR_RESULTS = {
         key: ", ".join(str(v) for v in values if v is not None)
         for key, values in (final_ocr or {}).items()
         if values is not None
     }
-    # Changed: Add confidence scores (use max confidence for each label)
+    # Độ tin cậy mỗi nhãn = giá trị lớn nhất
     OCR_RESULTS["_confidences"] = {key: max(scores) * 100 if scores else 0 for key, scores in label_confidences.items()}
     OCR_RESULTS["VV"]= OCR_RESULTS.get("VV", "").replace("\n"," ").strip()
     value = OCR_RESULTS.get("NUMBERPAGE")
@@ -592,15 +562,14 @@ def _run_detection_and_ocr_chinhly(image_paths, logger, request_id: str = "N/A")
     if "THELOAI" in OCR_RESULTS.keys():
         theloai_val = OCR_RESULTS.get("THELOAI", "")
         vv_val = OCR_RESULTS.get("VV", "")
-        # Case-insensitive check — OCR từ ảnh thường trả về chữ HOA (CÔNG VĂN)
-        # trong khi sentence_case đã chuyển thành "Công văn"
+        # So khớp không phân biệt hoa thường
         if theloai_val and theloai_val.lower() in vv_val.lower():
             import re as _re_local
             pattern = _re_local.compile(_re_local.escape(theloai_val), _re_local.IGNORECASE)
             OCR_RESULTS["VV"] = pattern.sub("", vv_val).strip()
         logger.info(f"Kết quả OCR THE LOAI:: {OCR_RESULTS}")
     elif "VV" in OCR_RESULTS.keys() and "THELOAI" not in OCR_RESULTS.keys():
-        # Khi không detect được THELOAI riêng, thử tách prefix thể loại từ đầu VV
+        # Không có vùng tên loại: tách tên loại từ đầu trích yếu
         vv_val = OCR_RESULTS.get("VV", "")
         _DOC_TYPES = [
             "CÔNG VĂN", "QUYẾT ĐỊNH", "NGHỊ ĐỊNH", "THÔNG TƯ", "THÔNG BÁO",
@@ -624,19 +593,15 @@ def _run_detection_and_ocr_chinhly(image_paths, logger, request_id: str = "N/A")
     celery_logger.info(f"Ending Page: {OCR_RESULTS}")
     return OCR_RESULTS
 
-#####################################
 
 def government_flow(context: dict, logger) -> dict:
-    """
-    Processing logic for Government ('Chính quyền') documents.
-    """
+    """Luồng văn bản chính quyền."""
     logger.info(f"Executing Government Flow for request {context['request_id']}")
     
-    # Run the common detection and OCR part
     request_id = context.get("request_id", "N/A")
     final_ocr = _run_detection_and_ocr(context["image_paths"], logger, request_id)
 
-    # --- Schema Mapping for Government Documents ---
+    # Ánh xạ trường văn bản chính quyền
     json_data = {
         "SVB": final_ocr.get("NO", ""),
         "KH": final_ocr.get("NO", ""),
@@ -682,24 +647,25 @@ def government_flow(context: dict, logger) -> dict:
 
 
 def chinhly_flow(context: dict, logger) -> dict:
-    """
-    Processing logic for chỉnh lý  documents.
-    """
+    """Luồng văn bản chỉnh lý."""
     logger.info(f"Executing Chỉnh lý Flow for request {context['request_id']}")
     request_id = context.get("request_id", "N/A")
     final_ocr = _run_detection_and_ocr_chinhly(context["image_paths"], logger, request_id)
     security_status = "Mật" if "Có" in str(final_ocr.get("SECURITY")) else ""
-    # Map detection label confidences to field code confidences
+    # Độ tin cậy theo mã trường
     original_confidences = final_ocr.get("_confidences", {})
     json_data = {
         "SKH": final_ocr.get("NO", "").replace("Số", "").replace(":", "").replace(" ", "").replace("SỐ", "").strip(),
         "TG": final_ocr.get("ORG", ""),
         "NT": extract_date_format(final_ocr.get("DATE", "")),
-        "TLVTY": (final_ocr.get("THELOAI", "") + " " + final_ocr.get("VV", "")).strip(),
+        "TLVTY": join_tlvty(final_ocr.get("THELOAI", ""), final_ocr.get("VV", "")),
         "GC": "",
         "DM": security_status,
-        "BG": True if final_ocr["DOMAT"] == "bản chính" else False,
+        "BG": final_ocr["DOMAT"] in ("bản gốc", "bản chính"),
+        "bangoc": final_ocr["DOMAT"] == "bản gốc",
         "BS": True if final_ocr["DOMAT"] == "bản sao" else False,
+        "Banthao": final_ocr["DOMAT"] == "bản dự thảo",
+        "banphoto": final_ocr["DOMAT"] == "bản photo",
         "TS": final_ocr.get("NUMBERPAGE", ""),
         "NKVB": final_ocr.get("SIGNER", ""),
         "Page": final_ocr.get("Page", 1),
@@ -712,6 +678,9 @@ def chinhly_flow(context: dict, logger) -> dict:
             "DM": original_confidences.get("SECURITY", 0),
             "BG": 0,
             "BS": 0,
+            "bangoc": 0,
+            "Banthao": 0,
+            "banphoto": 0,
             "TS": original_confidences.get("NUMBERPAGE", 0),
             "NKVB": original_confidences.get("SIGNER", 0),
         }
@@ -732,66 +701,13 @@ def chinhly_flow(context: dict, logger) -> dict:
     
     return {"final_json": json_data_final, "raw_text": raw_text}
 
-# def government_flow(context: dict, logger) -> dict:
-#     """
-#     Processing logic for Government ('Chính quyền') documents.
-#     """
-#     logger.info(f"Executing Government Flow for request {context['request_id']}")
-    
-#     # Run the common detection and OCR part
-#     final_ocr = _run_detection_and_ocr(context["image_paths"], logger)
-    
-#     # --- Schema Mapping for Government Documents ---
-#     json_data = {
-#         "CodeNumber": final_ocr.get("NO", ""),
-#         "CodeNotation": final_ocr.get("NO", ""),
-#         "OrganName": final_ocr.get("ORG", ""),
-#         "IssuedDate": final_ocr.get("DATE", ""),
-#         "Signer": final_ocr.get("SIGNER", ""), # Note: The provided script didn't map this, but it seems logical to.
-#         "Subject": final_ocr.get("VV", ""),
-#         "Description": "",
-#         "PageAmount": len(context["image_paths"]),
-#         "ConfidenceLevel": "Bản chính",
-#         "Language": "Tiếng Việt",
-#         "Mode": "",
-#         "Format": "",
-#         "Autograph": "",
-#         "InforSign": "",
-#         "TypeName": final_ocr.get("THELOAI", "")
-#     }
-    
-#     try:
-#         if json_data["Subject"] !="":
-#             summary_prompt = f'Sinh ra list 6 từ khóa (mỗi từ khóa gồm 2-3 từ đơn) từ đoạn text sau: {json_data["Subject"]}'
-#             keywords = call_vllm(prompt=summary_prompt, image_path=None)
-#             json_data["Keyword"] = keywords.replace("1.","").replace("2.",",").replace("3.",",").replace("4.",",").replace("5.",",").replace("6.",",").replace("\n","")
-#         else:
-#             json_data["Keyword"] = ""
-#     except Exception as e:
-#         logger.warning(f"Government Flow: Could not generate keywords: {e}")
-#         json_data["Keyword"] = ""
-#     logger.info(f"Government Flow: Extracted JSON data: {json_data}")
-#     final_fields = get_fields(context["customer_id"], context["config_template_id"], json_data)
-    
-    # json_data_final = {
-    #     "document_type": json_data["TypeName"],
-    #     "template_id": context["config_template_id"],
-    #     "customer_id": context["customer_id"],
-    #     "pages_number": json_data["PageAmount"],
-    #     "fields": final_fields,
-    #     "confidence_score": round(random.uniform(0.85, 0.98), 4)
-    # }
-#     raw_text = " ".join(map(str, final_ocr.values()))
-
-#     return {"final_json": json_data_final, "raw_text": raw_text}
-
 
 def curriculum_vitae_flow(context: dict, logger) -> dict:
-    """Processing logic for Curriculum Vitae (CV) documents."""
+    """Luồng lý lịch."""
     image_paths = context["image_paths"]
     customer_id = context["customer_id"]
     config_template_id = context["config_template_id"]
-    temp_folder = context["temp_folder"] # For saving new crops
+    temp_folder = context["temp_folder"]
     
     logger.info(f"Executing CV Flow for request {context['request_id']}")
 
@@ -799,7 +715,7 @@ def curriculum_vitae_flow(context: dict, logger) -> dict:
     signer_status = False
     signer_cropped_image_paths = []
     
-    # Special half-page crop for CV
+    # Cắt nửa trên trang 1
     image_first = cv2.imread(image_paths[0])
     if image_first is not None:
         img_h, img_w = image_first.shape[:2]
@@ -821,17 +737,17 @@ def curriculum_vitae_flow(context: dict, logger) -> dict:
     if crop_path is not None:
         ocr_json["VV"] = call_vllm(prompt=vv_prompt, image_path=crop_path)
     else:
-        ocr_json["VV"] = "{}"  # or some default
+        ocr_json["VV"] = "{}"
 
-    # Logic Head-Tail First: Ưu tiên trang đầu và trang cuối trước để tìm SIGNER
+    # Tìm chữ ký: trang đầu, trang cuối, rồi các trang giữa
     num_pages = len(image_paths)
     check_order = []
     if num_pages > 0:
-        check_order.append(0)  # Trang đầu
+        check_order.append(0)
     if num_pages > 1:
-        check_order.append(num_pages - 1)  # Trang cuối
+        check_order.append(num_pages - 1)
     for i in range(1, num_pages - 1):
-        check_order.append(i)  # Các trang trung gian
+        check_order.append(i)
 
     for idx in check_order:
         if signer_status:
@@ -849,15 +765,15 @@ def curriculum_vitae_flow(context: dict, logger) -> dict:
                 signer_crop_path = f"{os.path.splitext(img_path)[0]}_crop_signer_{x1}.jpg"
                 cv2.imwrite(signer_crop_path, crop_img)
                 signer_cropped_image_paths.append(signer_crop_path)
-                signer_status = True # We can collect all signers
-            elif label == "ORG" and "ORG" not in ocr_json: # Only first page ORG
+                signer_status = True
+            elif label == "ORG" and "ORG" not in ocr_json: # chỉ lấy ORG ở trang 1
                  crop_img = image[y1:y2, x1:x2]
                  org_crop_path = f"{os.path.splitext(img_path)[0]}_crop_org_{x1}.jpg"
                  cv2.imwrite(org_crop_path, crop_img)
                  ocr_json["ORG"] = call_vllm(prompt=PROMPT_MAPPING["ORG"], image_path=org_crop_path)
 
 
-    # Process Signer images
+    # Đọc vùng chữ ký
     date, signer = "", ""
     for signer_path in signer_cropped_image_paths:
         text = call_vllm(prompt='<image>\nNhận diện tất cả TEXT trong ảnh...', image_path=signer_path)
@@ -869,12 +785,11 @@ def curriculum_vitae_flow(context: dict, logger) -> dict:
                 date_and_signer = json.loads(date_and_signer_str.replace("```json\n","").replace("```",""))
                 date = date_and_signer.get("Ngày tháng năm", "")
                 signer = date_and_signer.get("Người ký xác nhận", "")
-                break # Found what we need
+                break
             except (json.JSONDecodeError, KeyError) as e:
                 logger.warning(f"Could not parse signer JSON: {e}")
                 continue
     
-    # Structure final JSON
     json_data = {"SVB": "", "KH": "", "CQBH": ocr_json.get("ORG", "")}
     try:
         vv_data = json.loads(ocr_json["VV"].replace("```json\n", "").replace("```", ""))
@@ -894,20 +809,20 @@ def curriculum_vitae_flow(context: dict, logger) -> dict:
         "customer_id": customer_id, "pages_number": len(image_paths),
         "fields": final_fields, "confidence_score": round(random.uniform(0.85, 0.98), 4)
     }
-    raw_text = json_data["TTNDVB"] # A representative raw text
+    raw_text = json_data["TTNDVB"]
     
     return {"final_json": json_data_final, "raw_text": raw_text}
 
 
 def hoso_flow(context: dict, logger) -> dict:
-    """Processing logic for dynamic, template-based documents."""
+    """Luồng bìa hồ sơ."""
     image_paths = context["image_paths"]
     customer_id = context["customer_id"]
     config_template_id = context["config_template_id"]
 
     logger.info(f"Executing Dynamic Flow for request {context['request_id']}")
     
-    # Aggregate all text from all pages
+    # Gộp nội dung các trang
     raw_text_parts = []
     for img_path in image_paths:
         try:
@@ -946,7 +861,6 @@ def hoso_flow(context: dict, logger) -> dict:
 
     except Exception as e:
         logger.error(f"Error getting dynamic schema fields: {e}")
-        # Return an empty structure on failure
         final_fields = []
 
     json_data_final = {

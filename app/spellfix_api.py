@@ -1,12 +1,4 @@
-"""Dịch vụ sửa lỗi chính tả bằng model ProtonX Legal Text Correction (T5 seq2seq).
-
-Chạy riêng (giống detectron2_api) để model chỉ nạp một lần trên GPU:
-    uvicorn app.spellfix_api:app --host 0.0.0.0 --port 8006
-
-Model chỉ nhận tối đa ~160 token nên văn bản dài được cắt theo câu thành nhiều đoạn,
-sửa theo lô rồi ghép lại. Đoạn nào có kết quả lệch độ dài bất thường (dấu hiệu model
-sinh thêm/bớt nội dung) thì giữ nguyên bản gốc.
-"""
+"""Dịch vụ sửa chính tả ProtonX (cổng 8006), nạp mô hình một lần trên GPU."""
 import logging
 import os
 import re
@@ -62,7 +54,7 @@ def _n_tokens(tokenizer, text: str) -> int:
 
 
 def _chunk(tokenizer, text: str, limit: int) -> List[str]:
-    """Cắt theo câu, gộp các câu liền nhau sao cho mỗi đoạn không vượt quá limit token."""
+    """Chia văn bản theo câu, mỗi đoạn không vượt quá limit token."""
     if _n_tokens(tokenizer, text) <= limit:
         return [text]
     pieces = []

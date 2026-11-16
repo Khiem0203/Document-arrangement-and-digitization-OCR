@@ -16,7 +16,7 @@ _STARTUP_LOG = os.path.join(
 
 
 def _startup_log(msg: str):
-    """Ghi vào file startup log tập trung và đồng thời vào worker log."""
+    """Ghi log kiểm tra kết nối vào startup log và log worker."""
     _log.info(msg)
     try:
         os.makedirs(os.path.dirname(_STARTUP_LOG), exist_ok=True)
@@ -37,7 +37,7 @@ def _check_connections(sender, **kwargs):
     _startup_log(f"  WORKER STARTUP — {worker_name}")
     _startup_log("=" * 60)
 
-    # --- PostgreSQL (celery_results) ---
+    # PostgreSQL (celery_results)
     backend_url = os.getenv("CELERY_RESULT_BACKEND", "")
     url = backend_url.replace("db+postgresql://", "postgresql://", 1).split("?")[0]
     p = urlparse(url)
@@ -55,7 +55,7 @@ def _check_connections(sender, **kwargs):
     except Exception as e:
         _startup_log(f"  [FAIL] PostgreSQL  {pg_host}:{pg_port}/{pg_db}  →  {e}")
 
-    # --- Model services ---
+    # Dịch vụ mô hình
     import requests
 
     def _base(url: str) -> str:
@@ -94,7 +94,7 @@ def _check_connections(sender, **kwargs):
 
 @worker_process_init.connect
 def _init_spellfix_state(**kwargs):
-    """Mỗi tiến trình con kiểm tra ProtonX một lần; request sau dùng lại kết quả, không kiểm tra lại."""
+    """Kiểm tra ProtonX một lần cho mỗi tiến trình con."""
     from .utils import check_spellfix
     check_spellfix(force=True)
 
@@ -110,7 +110,7 @@ celery_app = Celery(
     include=['app.tasks_new']
 )
 
-# --- NEW Simplified Queue setup for the 3-stage pipeline ---
+# Hàng đợi
 prepare_exchange          = Exchange('prepare_exchange',          type='direct')
 process_exchange          = Exchange('process_exchange',          type='direct')
 webhook_exchange          = Exchange('webhook_exchange',          type='direct')
@@ -129,7 +129,7 @@ celery_app.conf.task_queues = (
     Queue('phieutin_db_queue',       phieutin_db_exchange,      routing_key='phieutin_db_task'),
 )
 
-# --- NEW Simplified Routes ---
+# Định tuyến tác vụ
 celery_app.conf.task_routes = {
     'routing_and_preparation_task':  {'queue': 'prepare_queue',          'routing_key': 'prepare_task'},
     'dispatch_and_process_task':     {'queue': 'process_queue',          'routing_key': 'process_task'},
@@ -141,14 +141,14 @@ celery_app.conf.task_routes = {
     'ocr_process_task':              {'queue': 'process_queue',          'routing_key': 'process_task'},
 }
 
-# --- Other Celery settings ---
+# Cấu hình khác
 celery_app.conf.update(
     task_track_started=True,
     broker_connection_retry_on_startup=True,
     database_engine_options={'pool_recycle': 3600},
 
-    # Prefetch & acks_late: cho phép trả task về RabbitMQ khi pause/stop
-    worker_prefetch_multiplier=1,   # Chỉ lấy 1 task/process (mặc định 4)
-    task_acks_late=True,            # Acknowledge SAU khi hoàn thành (không phải khi nhận)
-    task_reject_on_worker_lost=True,  # Worker chết → task trả về RabbitMQ
+    # Trả task về RabbitMQ khi tạm dừng/dừng
+    worker_prefetch_multiplier=1,   # 1 task mỗi tiến trình (mặc định 4)
+    task_acks_late=True,            # Xác nhận sau khi chạy xong
+    task_reject_on_worker_lost=True,  # Worker chết -> task trả về RabbitMQ
 )

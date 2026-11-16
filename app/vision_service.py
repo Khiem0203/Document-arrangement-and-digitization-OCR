@@ -9,10 +9,9 @@ import io
 import re
 
 
-# Configure logger
 logger = logging.getLogger(__name__)
 
-# Environment variables with default values
+# Cấu hình từ biến môi trường
 VLLM_API_URL = (
     os.getenv("VLLM_API_URL")
     or os.getenv("VISION_MODEL_SERVER")
@@ -74,7 +73,7 @@ def call_vllm(prompt: str, image_path: Optional[str] = None, image_base64: Optio
     response.raise_for_status()
     return response.json()["choices"][0]["message"]["content"].strip()
 
-# Alias để không phải sửa callers cũ
+# Tên cũ, giữ cho nơi gọi hiện có
 call_vllm_base64 = call_vllm
 
 
