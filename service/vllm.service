@@ -9,14 +9,15 @@ Group=your_group
 WorkingDirectory=/path/to
 Environment="HF_HUB_OFFLINE=1"
 Environment="PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True"
+Environment="VLLM_USE_FLASHINFER_SAMPLER=0"
 ExecStart=/path/to/.venv/bin/vllm serve "/path/to/.cache/huggingface/hub/models--5CD-AI--Vintern-1B-v3_5/snapshots/4b1419d857c09c5b38e1c06ef9ebf64ddd221a79" \
   --trust-remote-code \
   --dtype bfloat16 \
-  --max-model-len 4096 \
-  --gpu-memory-utilization 0.3 \
-  --max-num-batched-tokens 4096 \
-  --max-num-seqs 8 \
-  --limit-mm-per-prompt image=1,video=0 \
+  --max-model-len 2048 \
+  --gpu-memory-utilization 0.2 \
+  --max-num-batched-tokens 2048 \
+  --max-num-seqs 4 \
+  --limit-mm-per-prompt '{"image": 1, "video": 0}' \
   --allowed-local-media-path /path/to/OCR_CELERY/temp_processing/ \
   --disable-log-stats \
   --port 8005
