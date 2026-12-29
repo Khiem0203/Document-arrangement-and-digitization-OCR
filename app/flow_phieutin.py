@@ -5,23 +5,12 @@ import asyncio
 import httpx
 import base64
 from celery.utils.log import get_task_logger
+from .prompts import PROMPT_MAPPING
 from .vision_service import call_vllm_async
 
 celery_logger = get_task_logger(__name__)
 
 DETECTRON2_PHIEUTIN_API = os.getenv("DETECTRON2_PHIEUTIN_API", "http://localhost:8010/detectron2_phieutin/detect")
-
-PROMPT_MAPPING_PHIEUTIN = {
-    "key":            '<image>\nNhận diện TEXT trong ảnh. Chỉ trả ra TEXT nhận diện được, không trả ra gì thêm.',
-    "hopso":          '<image>\nNhận diện TEXT trong ảnh. Chỉ trả ra TEXT số nhận diện được, giữ nguyên số 0 ở đầu nếu có, không trả ra gì thêm.',
-    "hososo":         '<image>\nNhận diện TEXT trong ảnh. Chỉ trả ra TEXT số nhận diện được, giữ nguyên số 0 ở đầu nếu có, không trả ra gì thêm.',
-    "tieudehoso":     '<image>\nNhận diện toàn bộ TEXT trong ảnh. Trả ra TEXT nhận diện được, giữ nguyên xuống dòng, không trả ra gì thêm.',
-    "thoigiantailieu": '<image>\nNhận diện TEXT trong ảnh. Chỉ trả ra TEXT nhận diện được, không trả ra gì thêm.',
-    "soto":           '<image>\nNhận diện TEXT trong ảnh. Chỉ trả ra số, không trả ra gì thêm.',
-    "thoigianbaoquan": '<image>\nNhận diện TEXT trong ảnh. Chỉ trả ra TEXT nhận diện được, không trả ra gì thêm.',
-    "quanlybienban":  '<image>\nNhận diện TEXT trong ảnh. Chỉ trả ra TEXT nhận diện được, không trả ra gì thêm.',
-    "DEFAULT":        '<image>\nNhận diện TEXT trong ảnh. Chỉ trả ra TEXT nhận diện được, không trả ra gì thêm.',
-}
 
 _PHIEUTIN_PREFIX_MAP = {
     "key":             ["Key:", "Mã phiếu tin :", "Mã phiếu tin:", r"Mã phiếu tin\s*:", r"mã phiếu tin\s*:", r"phiếu tin\s*:", r"tin\s*:"],
@@ -36,7 +25,7 @@ _PHIEUTIN_PREFIX_MAP = {
 
 
 def detectron_process_phieutin(image_path: str, request_id: str = "N/A") -> list:
-    """Gọi dịch vụ Detectron2 phiếu tin (cổng 8010)."""
+    """Call the phieutin Detectron2 service."""
     try:
         with open(image_path, 'rb') as img_file:
             img_data = img_file.read()
@@ -59,7 +48,7 @@ def detectron_process_phieutin(image_path: str, request_id: str = "N/A") -> list
 
 
 def _strip_phieutin_prefix(text: str, patterns) -> str:
-    """Bỏ nhãn in sẵn ở đầu chuỗi, thử lần lượt từng mẫu."""
+    """Strip the label prefix from the OCR string."""
     if isinstance(patterns, str):
         patterns = [patterns]
     for pattern in patterns:
@@ -70,7 +59,7 @@ def _strip_phieutin_prefix(text: str, patterns) -> str:
 
 
 def _strip_phieutin_residual_junk(text: str) -> str:
-    """Bỏ số thứ tự, dấu chấm ở đầu và mọi dấu hai chấm."""
+    """Strip a leftover ordinal number at the start."""
     if not text:
         return text
     text = re.sub(r"^\d{0,2}[\.．]+\s*", "", text)
@@ -79,7 +68,7 @@ def _strip_phieutin_residual_junk(text: str) -> str:
 
 
 def _normalize_phieutin_thoigianbaoquan(text: str) -> str:
-    """Chuẩn hoá hạn bảo quản: "N năm" hoặc "Vĩnh viễn"."""
+    """Normalize the retention period."""
     if not text:
         return text
     match = re.search(r"(\d+)\s*n[ăâa]m", text, re.IGNORECASE)
@@ -89,7 +78,7 @@ def _normalize_phieutin_thoigianbaoquan(text: str) -> str:
 
 
 def _run_detection_and_ocr_phieutin(image_paths, logger, request_id: str = "N/A"):
-    """Phát hiện vùng và nhận dạng phiếu tin (chỉ trang 1)."""
+    """Detect and OCR a phieutin: page 1 only, no multi-page signer search."""
     img_path = image_paths[0]
     temp_folder_base = os.path.dirname(os.path.dirname(img_path))
     crops_to_ocr = []
@@ -97,7 +86,7 @@ def _run_detection_and_ocr_phieutin(image_paths, logger, request_id: str = "N/A"
     image = cv2.imread(img_path)
     if image is not None:
         detected_objects = detectron_process_phieutin(img_path, request_id)
-        # Mỗi nhãn giữ một vùng có độ tin cậy cao nhất
+        # Keep only the highest confidence region per label
         best_detections = {}
         for box_info in detected_objects:
             x1, y1, x2, y2, label, confidence_score = box_info
@@ -115,7 +104,7 @@ def _run_detection_and_ocr_phieutin(image_paths, logger, request_id: str = "N/A"
     async def run_async_ocr():
         async with httpx.AsyncClient() as client:
             tasks = [
-                call_vllm_async(client, PROMPT_MAPPING_PHIEUTIN.get(c["label"], PROMPT_MAPPING_PHIEUTIN["DEFAULT"]), c["crop_path"])
+                call_vllm_async(client, PROMPT_MAPPING.get(c["label"], PROMPT_MAPPING["DEFAULT_PHIEUTIN"]), c["crop_path"])
                 for c in crops_to_ocr
             ]
             return await asyncio.gather(*tasks)
@@ -132,23 +121,19 @@ def _run_detection_and_ocr_phieutin(image_paths, logger, request_id: str = "N/A"
         if raw_results.get(label) and _PHIEUTIN_PREFIX_MAP.get(label):
             raw_results[label] = _strip_phieutin_prefix(raw_results[label], _PHIEUTIN_PREFIX_MAP[label])
 
-    # Bỏ số thứ tự, dấu chấm/hai chấm ở đầu ("2.:BC336" -> "BC336")
-    # cho trường mã/số/ngày, trừ tiêu đề hồ sơ
-    # không gồm hososo: dạng "01.01" sẽ bị cắt nhầm
     _RESIDUAL_JUNK_FIELDS = {"hopso", "soto", "quanlybienban", "thoigiantailieu", "thoigianbaoquan"}
     for label in _RESIDUAL_JUNK_FIELDS:
         if raw_results.get(label):
             raw_results[label] = _strip_phieutin_residual_junk(raw_results[label])
 
-    # Riêng key: bỏ mọi dấu hai chấm
+    # The key field has no colons
     if raw_results.get("key"):
         raw_results["key"] = raw_results["key"].replace(":", "").replace("：", "").strip()
 
-    # Chuẩn hóa hạn bảo quản
     if raw_results.get("thoigianbaoquan"):
         raw_results["thoigianbaoquan"] = _normalize_phieutin_thoigianbaoquan(raw_results["thoigianbaoquan"])
 
-    # Bỏ dấu cách trong trường số/mã
+    # Number and code fields have no spaces
     _NO_SPACE_FIELDS = {"hopso", "hososo", "soto", "quanlybienban", "thoigiantailieu"}
     for label in _NO_SPACE_FIELDS:
         if raw_results.get(label):
@@ -167,7 +152,7 @@ def _run_detection_and_ocr_phieutin(image_paths, logger, request_id: str = "N/A"
 
 
 def phieutin_flow(context: dict, logger) -> dict:
-    """Luồng phiếu tin."""
+    """Phieutin processing flow."""
     logger.info(f"Executing Phieutin Flow for request {context['request_id']}")
     request_id = context.get("request_id", "N/A")
 

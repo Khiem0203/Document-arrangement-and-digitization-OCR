@@ -2,7 +2,6 @@ import json
 import gc
 import random
 import re
-from typing import Optional
 import os
 import psycopg2
 from celery.utils.log import get_task_logger
@@ -42,53 +41,59 @@ def extract_code_after_number(text):
         parts[-1] = replace_numbers(parts[-1])
     return "/".join(parts)
 
-# Tiền tố "Số"/"Số:" (kể cả "ố:" khi mất chữ S)
+# Số or Số: (even when OCR drops the S) before a number or a slash (number not filled in)
 _SO_PREFIX_RE = re.compile(r'^\s*S?[oóỏõọồôổớơợờởốộ]\s*:?\s*(?=[\d/])', re.IGNORECASE)
-# Bổ sung "/" bị mất: "743MTTQ-BTT" -> "743/MTTQ-BTT"
+# OCR drops the slash between number and code: 743MTTQ-BTT becomes 743/MTTQ-BTT
 _MISSING_SLASH_RE = re.compile(r'^(\d+)(?=[A-ZĐ]{2,})')
 
 def extract_number_and_code(text):
-    """Giữ đủ số và ký hiệu, bỏ tiền tố "Số" ("Số466-QĐ/TU" -> "466-QĐ/TU")."""
+    """Full document number: drop the Số prefix, keep both number and code."""
     value = _SO_PREFIX_RE.sub('', text).strip()
     return _MISSING_SLASH_RE.sub(r'\1/', value)
 
 def extract_date_format(text):
-    """Chuẩn hoá ngày về dd/mm/yyyy, phần thiếu điền 00."""
+    """Extract and format a Vietnamese date."""
 
-    # Đủ ngày, tháng, năm
+    # Full date
     pattern_full = r'(?:ngày\s*)?(\d{1,2})\s*tháng\s*(\d{1,2})\s*năm\s*(\d{4})'
     match_full = re.search(pattern_full, text, re.IGNORECASE)
     if match_full:
         day, month, year = match_full.groups()
         return f"{int(day):02d}/{int(month):02d}/{int(year):04d}"
 
-    # Thiếu ngày: "ngày tháng 10 năm 2025"
+    # Missing day
     pattern_month_year = r'ngày\s+tháng\s+(\d{1,2})\s+năm\s+(\d{4})'
     match_month_year = re.search(pattern_month_year, text, re.IGNORECASE)
     if match_month_year:
         month, year = match_month_year.groups()
         return f"00/{int(month):02d}/{int(year):04d}"
 
-    # Thiếu tháng: "ngày 15 tháng năm 2025"
+    # Missing month
     pattern_day_year = r'ngày\s+(\d{1,2})\s+tháng\s+năm\s+(\d{4})'
     match_day_year = re.search(pattern_day_year, text, re.IGNORECASE)
     if match_day_year:
         day, year = match_day_year.groups()
         return f"{int(day):02d}/00/{int(year):04d}"
 
-    # Chỉ có năm: "ngày tháng năm 2012"
+    # Year only
     pattern_year_only = r'ngày\s+tháng\s+năm\s+(\d{4})'
     match_year_only = re.search(pattern_year_only, text, re.IGNORECASE)
     if match_year_only:
         year = match_year_only.group(1)
         return f"00/00/{int(year):04d}"
 
-    # Dạng DD/MM/YYYY hoặc DD-MM-YYYY
+    # DD/MM/YYYY format
     pattern_fallback = r'(\d{1,2})[/.-](\d{1,2})[/.-](\d{4})'
     match_fallback = re.search(pattern_fallback, text)
     if match_fallback:
         d, m, y = match_fallback.groups()
         return f"{int(d):02d}/{int(m):02d}/{int(y):04d}"
+
+    # YYYY-MM-DD format
+    match_iso = re.search(r'(?<!\d)(\d{4})-(\d{1,2})-(\d{1,2})(?!\d)', text)
+    if match_iso:
+        y, m, d = match_iso.groups()
+        return f"{int(d):02d}/{int(m):02d}/{y}"
 
     return text
 
@@ -130,30 +135,26 @@ def load_config(CustomerID, ConfigTemplateID):
         raise
 
 def sort_fields_by_order(fields: list) -> list:
-    """Sắp trường theo Order."""
+    """Sort a list of dicts by Order ascending."""
     return sorted(fields, key=lambda x: x.get("Order", 0))
 
 
-# Mã trường của mẫu -> khoá kết quả OCR
-# Mẫu cũ dùng mã SVB, KH, CQBH...; mẫu mới dùng SKH, NT, TG...
+# Map template field codes to OCR keys
 _TEMPLATE_CODE_MAP = {
-    "SKH":  "KH",       # Số, ký hiệu
-    "NT":   "NKy",      # Ngày tháng
-    "TG":   "CQBH",     # Tác giả = Cơ quan ban hành
-    "BG":   "LB",       # Bản gốc/Bản chính (xét giá trị LB)
-    "BS":   "LB",       # Bản sao (xét giá trị LB)
-    "GC":   "GHICHU",   # Ghi chú
-    "NKVB": "NK",       # Người ký văn bản
-    # TLVTY: ghép riêng bên dưới
+    "SKH":  "KH",
+    "NT":   "NKy",
+    "TG":   "CQBH",
+    "GC":   "GHICHU",
+    "NKVB": "NK",
 }
 
 
 def join_tlvty(the_loai: str, trich_yeu: str) -> str:
-    """Ghép tên loại và trích yếu thành một câu."""
+    """Join document type and summary."""
     the_loai, trich_yeu = (the_loai or "").strip(), (trich_yeu or "").strip()
     words = trich_yeu.split()
     is_title = lambda w: len(w) > 1 and w[0].isupper() and w[1:].islower()
-    # Chỉ hạ chữ đầu khi là từ thường ("Về việc"), không hạ viết tắt, tên riêng
+    # Lowercase the first letter of ordinary words only, not abbreviations
     if the_loai and words and is_title(words[0]) and not (len(words) > 1 and is_title(words[1])):
         trich_yeu = trich_yeu[0].lower() + trich_yeu[1:]
     combined = f"{the_loai} {trich_yeu}".strip()
@@ -161,26 +162,22 @@ def join_tlvty(the_loai: str, trich_yeu: str) -> str:
 
 
 def _resolve_field_value(field_code: str, ocr_json: dict) -> str:
-    """Lấy giá trị trường: theo mã trường, không có thì theo bảng ánh xạ."""
+    """Get a field value, preferring the new mapping and falling back to the code."""
     if field_code == "TLVTY":
         cached = ocr_json.get("TLVTY", "")
         if cached:
             return str(cached)
         return join_tlvty(ocr_json.get("TLVB", ""), ocr_json.get("TTNDVB", ""))
-    if field_code == "BG":
-        if "BG" in ocr_json:
-            return str(ocr_json["BG"])
-        lb = ocr_json.get("LB", "")
-        return lb if lb == "Bản chính" else ""
-    if field_code == "BS":
-        if "BS" in ocr_json:
-            return str(ocr_json["BS"])
-        lb = ocr_json.get("LB", "")
-        return lb if lb == "Bản sao" else ""
         
-    # Ưu tiên khoá trùng mã trường (luồng chỉnh lý)
+    if field_code == "BG" and "BG" not in ocr_json:
+        # Blue ink (Bản gốc) or red stamp (Bản chính)
+        lb = ocr_json.get("LB", "")
+        return True if lb in ("Bản gốc", "Bản chính") else ""
+    if field_code == "BS" and "BS" not in ocr_json:
+        # A black and white signature (LB = Bản photo) counts as a copy
+        return True if ocr_json.get("LB", "") == "Bản photo" else ""
+
     val = ocr_json.get(field_code, "")
-    # Không có thì tra bảng ánh xạ (luồng chính quyền)
     if val in (None, "") and field_code in _TEMPLATE_CODE_MAP:
         ocr_key = _TEMPLATE_CODE_MAP[field_code]
         val = ocr_json.get(ocr_key, "")
@@ -221,7 +218,7 @@ def get_fields(CustomerID: int, ConfigTemplateID: int, ocr_json: dict):
                 field["Value"]   = ""
                 field["Percent"] = 0
 
-            # Hậu xử lý theo mã trường
+            # Post-process by field code
             if field_code in ("SVB", "CodeNumber") and field["Value"]:
                 field["Value"] = extract_number(field["Value"])
             elif field_code in ("KH", "CodeNotation") and field["Value"]:
@@ -250,7 +247,6 @@ def get_fields_by_name(CustomerID: int, ConfigTemplateID: int, ocr_json: dict):
         json_schema = load_config(CustomerID, ConfigTemplateID)
         ConfigTemplateObject = json.loads(json_schema["ConfigTemplateObject"])
 
-        # Độ tin cậy từ kết quả OCR
         confidence_scores = ocr_json.get("_confidences", {})
 
         fields = []
@@ -270,8 +266,6 @@ def get_fields_by_name(CustomerID: int, ConfigTemplateID: int, ocr_json: dict):
             }
 
             if field["Value"]:
-                # Độ tin cậy từ Detectron2
-                # Khớp theo Code, rồi theo Name
                 field["Percent"] = confidence_scores.get(item["Code"], confidence_scores.get(field_name, 100 * random.uniform(0.88, 0.98)))
             else:
                 field["Value"] = ""

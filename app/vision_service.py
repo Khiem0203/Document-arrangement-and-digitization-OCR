@@ -11,12 +11,8 @@ import re
 
 logger = logging.getLogger(__name__)
 
-# Cấu hình từ biến môi trường
-VLLM_API_URL = (
-    os.getenv("VLLM_API_URL")
-    or os.getenv("VISION_MODEL_SERVER")
-    or "http://localhost:8005/v1/chat/completions"
-)
+# Settings from environment variables
+VLLM_API_URL = os.getenv("VLLM_API_URL") or os.getenv("VISION_MODEL_SERVER") or "http://localhost:8005/v1/chat/completions"
 VLLM_MODEL_NAME = os.getenv(
     "LLM_MODEL",
     "5CD-AI/Vintern-1B-v3_5"
@@ -53,7 +49,8 @@ def encode_image_to_base64(image_path: str) -> str:
         logger.error(f"Error processing image {image_path}: {e}")
         raise
 
-def call_vllm(prompt: str, image_path: Optional[str] = None, image_base64: Optional[str] = None, max_tokens: int = 1300) -> str:
+def call_vllm(prompt: str, image_path: Optional[str] = None, image_base64: Optional[str] = None, max_tokens: int = 1300,
+              repetition_penalty: float = 1.0) -> str:
     headers = {"Content-Type": "application/json"}
     content = [{"type": "text", "text": prompt}]
 
@@ -66,18 +63,20 @@ def call_vllm(prompt: str, image_path: Optional[str] = None, image_base64: Optio
         "model": VLLM_MODEL_NAME,
         "messages": [{"role": "user", "content": content}],
         "max_tokens": max_tokens,
-        "temperature": 0.0
+        "temperature": 0.0,
+        "repetition_penalty": repetition_penalty
     }
 
     response = requests.post(VLLM_API_URL, headers=headers, json=data, timeout=120)
     response.raise_for_status()
     return response.json()["choices"][0]["message"]["content"].strip()
 
-# Tên cũ, giữ cho nơi gọi hiện có
+# Old name kept for existing callers
 call_vllm_base64 = call_vllm
 
 
-async def call_vllm_async(client: httpx.AsyncClient, prompt: str, image_path: str) -> str:
+async def call_vllm_async(client: httpx.AsyncClient, prompt: str, image_path: str, max_tokens: int = 1300,
+                          repetition_penalty: float = 1.0) -> str:
     headers = {"Content-Type": "application/json"}
     base64_image = encode_image_to_base64(image_path)
     content = [
@@ -88,8 +87,9 @@ async def call_vllm_async(client: httpx.AsyncClient, prompt: str, image_path: st
     data = {
         "model": VLLM_MODEL_NAME,
         "messages": [{"role": "user", "content": content}],
-        "max_tokens": 1300,
-        "temperature": 0.0
+        "max_tokens": max_tokens,
+        "temperature": 0.0,
+        "repetition_penalty": repetition_penalty
     }
 
     try:
