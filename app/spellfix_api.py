@@ -1,4 +1,4 @@
-"""Dịch vụ sửa chính tả ProtonX (cổng 8006), nạp mô hình một lần trên GPU."""
+"""Spelling correction service using ProtonX Legal Text Correction (T5 seq2seq)."""
 import logging
 import os
 import re
@@ -38,13 +38,27 @@ class CorrectResponse(BaseModel):
     texts: List[str]
 
 
+def _load_tokenizer():
+    try:
+        return AutoTokenizer.from_pretrained(MODEL_PATH)
+    except Exception as exc:
+        logger.warning(f"AutoTokenizer failed ({type(exc).__name__}: {exc}); loading tokenizer.json directly")
+    from huggingface_hub import hf_hub_download
+    from transformers import PreTrainedTokenizerFast
+    tok_file = (os.path.join(MODEL_PATH, "tokenizer.json") if os.path.isdir(MODEL_PATH)
+                else hf_hub_download(MODEL_PATH, "tokenizer.json"))
+    # T5 does not accept token_type_ids, so declare the inputs explicitly
+    return PreTrainedTokenizerFast(tokenizer_file=tok_file, eos_token="</s>", pad_token="<pad>", unk_token="<unk>",
+                                   model_input_names=["input_ids", "attention_mask"])
+
+
 def get_model():
     global _model, _tokenizer, _device
     with _lock:
         if _model is None:
             _device = "cuda" if torch.cuda.is_available() else "cpu"
             logger.info(f"Loading spellfix model {MODEL_PATH} on {_device} ({DTYPE})")
-            _tokenizer = AutoTokenizer.from_pretrained(MODEL_PATH)
+            _tokenizer = _load_tokenizer()
             _model = AutoModelForSeq2SeqLM.from_pretrained(MODEL_PATH, torch_dtype=DTYPE).to(_device).eval()
     return _model, _tokenizer, _device
 
@@ -54,7 +68,7 @@ def _n_tokens(tokenizer, text: str) -> int:
 
 
 def _chunk(tokenizer, text: str, limit: int) -> List[str]:
-    """Chia văn bản theo câu, mỗi đoạn không vượt quá limit token."""
+    """Split by sentence and merge neighbors so each chunk stays within the token limit."""
     if _n_tokens(tokenizer, text) <= limit:
         return [text]
     pieces = []
