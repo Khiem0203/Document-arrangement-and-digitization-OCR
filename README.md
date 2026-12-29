@@ -32,8 +32,8 @@ The system automates metadata extraction for documents being archived and digiti
 - Issuing authority (Tác giả / Cơ quan ban hành)
 - Document type and summary (Tên loại và trích yếu)
 - Signer (Người ký)
-- Original or copy status (Bản gốc / Bản sao), determined from the ink color of the signature
-- Confidentiality level (Độ mật), page count, and the handwritten sheet number of the document within its dossier (Trang số)
+- Copy type (Bản gốc / Bản chính / Bản photo), determined from the ink color of the signature
+- Page count and the handwritten sheet number of the document within its dossier (Trang số)
 
 The output fields are not fixed. They are driven by configuration templates stored in the business database (`sampleconfigdocuments`), so each customer can define its own field set, ordering and export rules without code changes.
 
@@ -41,7 +41,7 @@ Main characteristics:
 
 - **Asynchronous processing.** The API accepts a job, returns immediately with HTTP 202, and delivers the result to a callback URL when processing completes.
 - **Horizontal scaling.** CPU-bound, GPU-bound and network-bound stages run in separate Celery queues, so each stage can be scaled independently.
-- **Template-driven routing.** The document flow (government, record adjustment, CV, dossier, record slip) is selected automatically from the template name.
+- **Template-driven routing.** The document flow (government, record adjustment, dossier, record slip) is selected automatically from the template name.
 - **Vietnamese text normalization.** Post-processing covers spelling correction, administrative abbreviations, capitalization rules for organization names, and correction of place names against the national administrative unit catalog.
 
 ---
@@ -168,7 +168,7 @@ Every PDF under `s3_bucket/s3_prefix` is listed and processed in parallel, one t
 ### Stage 1: Preparation and routing (`prepare_queue`)
 
 1. Download the document from S3 storage. A missing object returns a webhook with error code 404.
-2. Rasterize the PDF into page images (100 DPI) and deskew the first page.
+2. Rasterize the PDF into page images (100 DPI), written straight to disk by `pdftoppm` with at most 4 processes per file, and deskew the first page.
 3. Read the PDF metadata (`/Creator`, `/CreationDate`) to fill the creator and creation date.
 4. Load the configuration template and select the processing flow from its name:
 
@@ -176,7 +176,6 @@ Every PDF under `s3_bucket/s3_prefix` is listed and processed in parallel, one t
 |---|---|
 | `chỉnh lý` | `chinhly`: record adjustment |
 | `chính quyền` | `government`: government administrative documents (default) |
-| `lý lịch` | `cv`: personal records |
 | `hồ sơ` | `hoso`: dynamic, template-based dossiers |
 | `phiếu tin` | `phieutin`: record slips |
 
@@ -184,8 +183,10 @@ Every PDF under `s3_bucket/s3_prefix` is listed and processed in parallel, one t
 
 1. **Layout detection.** Page images are sent to the Detectron2 service, which returns bounding boxes for 15 classes: `NO`, `DATE`, `ORG`, `THELOAI`, `VV`, `SENDTO`, `SIGNER`, `CHUCVU`, `RECEIVE`, `SAOY`, `PHULUC`, `TABLE`, `IMAGE`, `TEXT`, `BLANK`. The confidence threshold is 0.8.
 2. **Signer search.** Header fields are taken from page 1. For documents longer than 10 pages, the signature block is searched in parallel from the beginning and the end of the document.
-3. **Original or copy classification.** The ink color of the signature crop is analyzed in HSV space. Red or blue ink indicates an original, black ink indicates a copy.
-4. **Text recognition.** Each region crop is sent concurrently to the vLLM server with a prompt specific to its label.
+3. **Original or copy classification.** The ink color of the signature crop is analyzed in Lab space, relative to the paper color. Blue ink gives `Bản gốc`, red gives `Bản chính`, neither gives `Bản photo`.
+4. **Text recognition.** Each region crop is sent concurrently to the vLLM server with a prompt specific to its label (`app/prompts.py`). Red stamps are whitened in the image sent to the model, except for the sheet number crop.
+
+   In the `chinhly` flow, if the detector misses the number, issuing authority, date or summary that the template asks for, a fixed region of page 1 is cropped and read instead, and `app/fallback.py` extracts the field from it.
 5. **Model-based correction (ProtonX).** The recognized text of the labels listed in `SPELLFIX_LABELS` (default `ORG`, `VV`, `THELOAI`, `SENDTO`) is sent in a single batch to the ProtonX service, which restores diacritics and fixes OCR spelling errors. Numbers, dates and signer names are not sent. Texts longer than the model limit (about 160 tokens) are split by sentence and corrected piece by piece. A corrected piece whose length differs by more than 20% from the original is discarded, to guard against the model adding or dropping content. If the service is unavailable, this step is skipped (see [Feature switches](#feature-switches)).
 6. **Rule-based normalization.** Applied to the output of the previous step:
    - Spelling correction from `spell_dict.xlsx`.
@@ -292,12 +293,14 @@ The job state can also be queried at any time with `GET /api/request-status/{req
 |   |-- main_celery.py              FastAPI application and endpoints
 |   |-- celery_app.py               Celery application, queues and routing
 |   |-- tasks_new.py                Celery tasks (prepare, process, webhook, db, phieutin)
-|   |-- flows_new.py                Processing flows (government, chinhly, cv, hoso)
+|   |-- flows_new.py                Processing flows (government, chinhly, hoso)
 |   |-- flow_phieutin.py            Record slip flow
 |   |-- detectron2_api.py           Detection service for documents (port 8003)
 |   |-- detectron2_phieutin_api.py  Detection service for record slips (port 8010)
 |   |-- spellfix_api.py             ProtonX spelling correction service (port 8006)
 |   |-- vision_service.py           vLLM client
+|   |-- prompts.py                  Prompts sent to the vision model
+|   |-- fallback.py                 Fallback crops and red stamp removal
 |   |-- get_config_schema.py        Template loading and field mapping
 |   |-- utils.py                    S3, PDF, image utilities and text normalization
 |   |-- detect_color.py             Signature ink color detection
@@ -321,7 +324,7 @@ The job state can also be queried at any time with `GET /api/request-status/{req
 
 ## Prerequisites
 
-- Linux host with an NVIDIA GPU, a CUDA-compatible driver, and enough GPU memory for both Detectron2 and vLLM. vLLM is configured to use 80% of GPU memory by default.
+- Linux host with an NVIDIA GPU, a CUDA-compatible driver, and enough GPU memory for both Detectron2 and vLLM. `service/vllm.service` limits vLLM to 20% of GPU memory; adjust it to your GPU.
 - Python 3.10, managed with Conda (Miniconda or Anaconda).
 - Poppler utilities (`poppler-utils`), required by `pdf2image`.
 - Docker and Docker Compose, for RabbitMQ and PostgreSQL.
@@ -417,24 +420,25 @@ Optional variables that the code reads but `.env` does not define:
 | Variable | Default | Purpose |
 |---|---|---|
 | `VLLM_API_URL` | Not set | Overrides `VISION_MODEL_SERVER` when both are set. If neither is set, `http://localhost:8005/v1/chat/completions` is used. |
+| `SERVICE_WAIT_SECONDS` | `300` | Maximum time `start-service.sh` waits for each model service before giving up |
 | `FLOWER_URL` | `http://localhost:5555` | Flower endpoint used by the worker management API |
 | `PROJECT_DIR` | `/path/to/OCR_CELERY` | Project root, used for the startup connection log |
 
 ### 2. `docker-compose.yaml`
 
-| Line | Placeholder | Replace with |
-|---|---|---|
-| 11 | `RABBITMQ_DEFAULT_USER=your_rabbitmq_user` | Same user as in `CELERY_BROKER_URL` |
-| 12 | `RABBITMQ_DEFAULT_PASS=your_rabbitmq_password` | Same password as in `CELERY_BROKER_URL` |
-| 30 | `POSTGRES_USER=your_celery_db_user` | Same user as in `CELERY_RESULT_BACKEND` |
-| 31 | `POSTGRES_PASSWORD=your_celery_db_password` | Same password as in `CELERY_RESULT_BACKEND` |
+| Placeholder | Replace with |
+|---|---|
+| `RABBITMQ_DEFAULT_USER=your_rabbitmq_user` | Same user as in `CELERY_BROKER_URL` |
+| `RABBITMQ_DEFAULT_PASS=your_rabbitmq_password` | Same password as in `CELERY_BROKER_URL` |
+| `POSTGRES_USER=your_celery_db_user` | Same user as in `CELERY_RESULT_BACKEND` |
+| `POSTGRES_PASSWORD=your_celery_db_password` | Same password as in `CELERY_RESULT_BACKEND` |
 
 ### 3. `start-service.sh`
 
-| Line | Placeholder | Replace with |
-|---|---|---|
-| 8 | `CONDA_PATH="/path/to/miniconda3/condabin/conda"` | Path to the `conda` executable |
-| 10 | `PROJECT_DIR="/path/to/OCR_CELERY"` | Absolute path of this repository on the server |
+| Placeholder | Replace with |
+|---|---|
+| `CONDA_PATH="/path/to/miniconda3/condabin/conda"` | Path to the `conda` executable |
+| `PROJECT_DIR="/path/to/OCR_CELERY"` | Absolute path of this repository on the server |
 
 Worker counts per queue (`DEFAULT_*_WORKERS`) and concurrency (`CPU_CONCURRENCY`, `GPU_CONCURRENCY`) are set in the same file.
 
@@ -451,15 +455,15 @@ Worker counts per queue (`DEFAULT_*_WORKERS`) and concurrency (`CPU_CONCURRENCY`
 
 These values are not read from `.env` and must be edited directly in the source.
 
-| File | Line | Placeholder | Replace with |
-|---|---|---|---|
-| `app/main_celery.py` | 205-209 | `host="localhost"`, `database="celery_results"`, `user="your_celery_db_user"`, `password="your_celery_db_password"` | Result backend credentials, used by `GET /api/suggestions` |
-| `app/worker_manager.py` | 52 | `CELERY_BIN = "/path/to/anaconda3/envs/ocr/bin/celery"` | Path to the `celery` executable of the `ocr` environment |
-| `app/celery_app.py` | 13 | `"/path/to/OCR_CELERY"` (default of `PROJECT_DIR`) | Repository path, or set `PROJECT_DIR` in the environment |
-| `app/detectron2_api.py` | 30 | Default of `DETECTRON_WEIGHTS` | Used only when the variable is not set |
-| `app/detectron2_phieutin_api.py` | 29 | Default of `DETECTRON_PHIEUTIN` | Used only when the variable is not set |
-| `app/tasks_new.py` | 563-567, 599-603, 649-653 | Defaults of `POSTGRES_*` | Used only when the variables are not set |
-| `app/config.py` | 9 | `http://localhost:15672/...` | RabbitMQ management URL, if RabbitMQ is on another host |
+| File | Placeholder | Replace with |
+|---|---|---|
+| `app/main_celery.py` | `host="localhost"`, `database="celery_results"`, `user="your_celery_db_user"`, `password="your_celery_db_password"` | Result backend credentials, used by `GET /api/suggestions` |
+| `app/worker_manager.py` | `CELERY_BIN = "/path/to/anaconda3/envs/ocr/bin/celery"` | Path to the `celery` executable of the `ocr` environment |
+| `app/celery_app.py` | `"/path/to/OCR_CELERY"` (default of `PROJECT_DIR`) | Repository path, or set `PROJECT_DIR` in the environment |
+| `app/detectron2_api.py` | Default of `DETECTRON_WEIGHTS` | Used only when the variable is not set |
+| `app/detectron2_phieutin_api.py` | Default of `DETECTRON_PHIEUTIN` | Used only when the variable is not set |
+| `app/tasks_new.py` | Defaults of `POSTGRES_*` | Used only when the variables are not set |
+| `app/config.py` | `http://localhost:15672/...` | RabbitMQ management URL, if RabbitMQ is on another host |
 
 ### 6. Documentation files
 
@@ -483,14 +487,14 @@ docker compose up -d
 
 # 2. vision-language model server
 ~/.venv/bin/vllm serve "5CD-AI/Vintern-1B-v3_5" \
-  --trust-remote-code --max-model-len=2048 \
-  --gpu-memory-utilization 0.8 --port 8005
+  --trust-remote-code --max-model-len 2048 \
+  --gpu-memory-utilization 0.2 --max-num-seqs 4 --port 8005
 
 # 3. API, detection services and all Celery workers
 bash start-service.sh
 ```
 
-`start-service.sh` loads `.env` and waits for PostgreSQL to become available. It then starts both Detectron2 services (ports 8003 and 8010) and the ProtonX service (port 8006), waits up to `SPELLFIX_WAIT_SECONDS` for ProtonX to finish loading its model, and starts the FastAPI application (port 9090) and the workers for all seven queues. The first start downloads the ProtonX model (about 908 MB) from Hugging Face, which can take longer than the wait time. Logs are written to `logs/` and grouped by component.
+`start-service.sh` loads `.env`, then waits for PostgreSQL and for a successful RabbitMQ login. It starts both Detectron2 services (ports 8003 and 8010) and, only when `ENABLE_ML_SPELL_FIX` is on, the ProtonX service (port 8006), waiting up to `SPELLFIX_WAIT_SECONDS` for it. It then starts the FastAPI application (port 9090), waits until Detectron2 and vLLM respond (up to `SERVICE_WAIT_SECONDS` each) and starts the Celery workers. If a model service is not ready in time, no workers are started and pending jobs stay in RabbitMQ. The first start downloads the ProtonX model (about 908 MB) from Hugging Face. Logs are written to `logs/` and grouped by component.
 
 ### Running as systemd services
 
@@ -586,7 +590,7 @@ Interactive API documentation is available at `http://localhost:9090/docs`.
   ```
 
 - **Temporary files.** `temp_processing/<request_id>/` is removed after the webhook is sent. Folders of failed jobs remain and can be cleaned up periodically.
-- **Reliability.** Workers use late acknowledgement (`task_acks_late`) and a prefetch of 1. A task interrupted by a worker crash is returned to the queue.
+- **Reliability.** Workers use late acknowledgement (`task_acks_late`) and a prefetch of 1. A task interrupted by a crash or a restart is returned to the queue and reuses the pages already split in `temp_processing/`. Jobs that already failed are not retried; submit them again.
 
 ---
 
