@@ -23,33 +23,39 @@ from .tasks_new import (
     ocr_process_task,
     save_results_to_db_task,
     phieutin_prepare_task,
-    save_phieutin_to_db_task,
 )
 
 from .models import (
-    OCRRequest, SubmitResponse, PhieutinRequest, PhieutinSubmitResponse,
-    StatusResponse, ImageProcessingRequest,
-    ProfileRequest, ProfileResponse,
-    QueueStatusResponse, QueueControlResponse, WorkerInfo,
-    # Model quản lý worker
-    WorkerStartRequest, WorkerStopRequest, WorkerRestartRequest,
-    WorkerStartResponse, WorkerStopResponse, WorkerRestartResponse,
-    WorkerStatusResponse, WorkerPresetsResponse, WorkerPreset,
-    SuggestionResponse, SuggestionItem
+    OCRRequest,
+    SubmitResponse,
+    PhieutinRequest,
+    PhieutinSubmitResponse,
+    StatusResponse,
+    ImageProcessingRequest,
+    ProfileRequest,
+    ProfileResponse,
+    QueueStatusResponse,
+    WorkerInfo,
+    WorkerStartRequest,
+    WorkerStopRequest,
+    WorkerRestartRequest,
+    WorkerStartResponse,
+    WorkerStopResponse,
+    WorkerRestartResponse,
+    WorkerStatusResponse,
+    WorkerPresetsResponse,
+    WorkerPreset,
+    SuggestionResponse,
+    SuggestionItem,
 )
 
-from .worker_manager import (
-    start_workers, stop_workers, restart_workers,
-    get_worker_status, get_presets,
-    pause_queue, resume_queue, get_pause_status,
-    force_pause_queue
-)
+from .worker_manager import start_workers, stop_workers, restart_workers, get_worker_status, get_presets
 
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
 
-# Nhật ký riêng cho /api/crop-ocr
+# Separate log for /api/crop-ocr
 _crop_ocr_logger = logging.getLogger("crop_ocr")
 _crop_ocr_logger.setLevel(logging.INFO)
 _crop_ocr_logger.propagate = False
@@ -80,14 +86,14 @@ app.add_middleware(
 
 @app.on_event("startup")
 def _init_spellfix_state():
-    """Kiểm tra ProtonX một lần khi API khởi động."""
+    """/api/crop-ocr runs in the API process, so check ProtonX once at startup."""
     from .utils import check_spellfix
     check_spellfix(force=True)
 
 
 @app.post("/api/create_profile_name", response_model=ProfileResponse,status_code=200)
 async def create_profile_name(request: ProfileRequest):
-    """Đề xuất tên hồ sơ từ danh sách văn bản."""
+    """Build a profile name from a list of titles."""
     logger.info(f"Received profile creation request for customer_id: {request.customer_id}, config_template_id: {request.config_template_id} at {datetime.datetime.now().isoformat()}")
     profile_name = call_llm_for_profile_name(request.info)
     logger.info(f"profile name is {profile_name}")
@@ -98,11 +104,11 @@ async def create_profile_name(request: ProfileRequest):
 
 @app.post("/api/submit-ocr", response_model=SubmitResponse, status_code=202)
 async def submit_ocr_request(request: OCRRequest):
-    """Gửi tài liệu nhận dạng; kết quả trả qua webhook."""
+    """Accept an OCR request and create a chain of 4 tasks."""
     logger.info(f"Received OCR request for S3 path: {request.s3_path}, Template ID: {request.config_template_id}")
     
     workflow = chain(
-        # Task 1: chuẩn bị, chọn luồng (I/O)
+        # Preparation and routing
         routing_and_preparation_task.s(
             s3_path=request.s3_path,
             customer_id=request.customer_id,
@@ -114,13 +120,13 @@ async def submit_ocr_request(request: OCRRequest):
             document_id=request.document_id
         ).set(queue='prepare_queue'),
 
-        # Task 2: xử lý AI theo luồng (GPU)
+        # OCR
         dispatch_and_process_task.s().set(queue='process_queue'),
 
-        # Task 3: gửi webhook
+        # Send webhook
         send_webhook_task.s().set(queue='webhook_queue'),
 
-        # Task 4: lưu kết quả
+        # Save to database
         save_results_to_db_task.s().set(queue='db_queue'),
     )
     
@@ -135,7 +141,7 @@ async def submit_ocr_request(request: OCRRequest):
 
 @app.post("/api/submit-phieutin", response_model=PhieutinSubmitResponse, status_code=202)
 async def submit_phieutin_request(request: PhieutinRequest):
-    """Gửi lô phiếu tin; kết quả ghi vào bảng dataslips."""
+    """Accept a phieutin OCR request."""
     logger.info(f"Received Phieutin request: bucket={request.s3_bucket}, prefix={request.s3_prefix}")
 
     task = phieutin_prepare_task.apply_async(
@@ -164,7 +170,7 @@ async def get_suggestions(
     customer_id: Optional[int] = None,
     limit: int = 10
 ):
-    """Gợi ý nhập liệu từ kết quả đã lưu (field_type: ORG, SIGNER, VV, THELOAI)."""
+    """Suggest words for data entry from past OCR results."""
     logger.info(f"Suggestions requested: field_type={field_type}, q='{q}', customer_id={customer_id}")
     
     if field_type.upper() == "ORG":
@@ -176,7 +182,6 @@ async def get_suggestions(
     elif field_type.upper() in ("THELOAI", "TIEUDE"):
         codes = ("TLVB", "TypeName", "THELOAI", "TLVTY")
     else:
-        # Loại khác: dùng field_type làm mã trường
         codes = (field_type, field_type.upper())
 
     try:
@@ -185,11 +190,10 @@ async def get_suggestions(
             port=5432,
             database="celery_results",
             user="your_celery_db_user",
-            password="your_celery_db_password"
+            password="tryAndTouchThisBitch"
         )
         cursor = conn.cursor()
 
-        # Truy vấn JSONB: lấy giá trị theo mã trường, đếm tần suất
         query_sql = """
         WITH field_values AS (
             SELECT 
@@ -241,13 +245,12 @@ async def get_suggestions(
 
     except Exception as e:
         logger.error(f"Error fetching suggestions: {e}", exc_info=True)
-        # Lỗi thì trả danh sách rỗng
         return SuggestionResponse(field_type=field_type, suggestions=[])
 
 
 @app.post("/api/crop-ocr")
 async def crop_ocr_request(image: ImageProcessingRequest):
-    """Nhận dạng ảnh vùng chọn."""
+    """OCR one cropped image."""
     import time
     import asyncio
     from functools import partial
@@ -268,7 +271,7 @@ async def crop_ocr_request(image: ImageProcessingRequest):
 
 @app.get("/api/request-status/{request_id}", response_model=StatusResponse)
 async def get_request_status(request_id: str):
-    """Trạng thái xử lý theo request_id."""
+    """Get the status of a job."""
     task_result = AsyncResult(request_id, app=celery_app)
     
     result_info = task_result.info
@@ -286,11 +289,11 @@ async def health_check():
     return {"status": "healthy", "timestamp": datetime.datetime.now().isoformat()}
 
 
-# API giám sát hàng đợi
+# Queue API
 
 @app.get("/api/queue/process-queue/status", response_model=QueueStatusResponse)
 async def get_process_queue_status():
-    """Trạng thái process_queue: số worker, tác vụ đang chạy, đang chờ."""
+    """Processing queue status."""
     try:
         from celery import current_app
         inspect = current_app.control.inspect()
@@ -298,7 +301,6 @@ async def get_process_queue_status():
         active_tasks = inspect.active() or {}
         reserved_tasks = inspect.reserved() or {}
 
-        # Đếm tác vụ của các worker nhận process_queue
         workers_detail = []
         total_active = 0
         total_reserved = 0
@@ -335,7 +337,7 @@ async def get_process_queue_status():
                 reserved_tasks=reserved_count
             ))
 
-        # Độ dài hàng đợi từ RabbitMQ (cần bật management API)
+        # Pending tasks in RabbitMQ, skipped if unavailable
         messages_in_queue = 0
         try:
             from requests.auth import HTTPBasicAuth
@@ -367,11 +369,11 @@ async def get_process_queue_status():
         raise HTTPException(status_code=500, detail=f"Error getting queue status: {str(e)}")
 
 
-# API quản lý worker
+# Worker management API
 
 @app.post("/api/workers/start", response_model=WorkerStartResponse)
 async def api_start_workers(request: WorkerStartRequest):
-    """Khởi động worker cho một hàng đợi."""
+    """Start workers for a queue."""
     try:
         logger.info(f"Starting {request.num_workers} worker(s) for {request.queue_name} (concurrency={request.concurrency})")
         result = start_workers(
@@ -391,7 +393,7 @@ async def api_start_workers(request: WorkerStartRequest):
 
 @app.post("/api/workers/stop", response_model=WorkerStopResponse)
 async def api_stop_workers(request: WorkerStopRequest):
-    """Dừng worker của một hàng đợi."""
+    """Stop the workers of a queue."""
     try:
         logger.info(f"Stopping all workers for {request.queue_name}")
         result = stop_workers(queue_name=request.queue_name)
@@ -407,7 +409,7 @@ async def api_stop_workers(request: WorkerStopRequest):
 
 @app.post("/api/workers/restart", response_model=WorkerRestartResponse)
 async def api_restart_workers(request: WorkerRestartRequest):
-    """Khởi động lại worker của một hàng đợi."""
+    """Restart workers."""
     try:
         logger.info(f"Restarting workers for {request.queue_name}")
         result = restart_workers(
@@ -428,7 +430,7 @@ async def api_restart_workers(request: WorkerRestartRequest):
 
 @app.get("/api/workers/status", response_model=WorkerStatusResponse)
 async def api_worker_status(queue_name: str = None):
-    """Trạng thái worker (từ Flower)."""
+    """Get worker status."""
     try:
         logger.info(f"Getting worker status (filter: {queue_name})")
         result = get_worker_status(queue_name=queue_name)
@@ -444,7 +446,7 @@ async def api_worker_status(queue_name: str = None):
 
 @app.get("/api/workers/presets", response_model=WorkerPresetsResponse)
 async def api_worker_presets():
-    """Danh sách cấu hình worker dựng sẵn."""
+    """Get worker presets."""
     try:
         presets_dict = get_presets()
         presets = {
@@ -459,7 +461,7 @@ async def api_worker_presets():
 
 @app.post("/api/workers/start-preset")
 async def api_start_preset(request: WorkerStopRequest):
-    """Khởi động worker theo cấu hình dựng sẵn."""
+    """Start workers from a preset."""
     try:
         presets = get_presets()
 

@@ -1,9 +1,9 @@
 from pydantic import BaseModel, HttpUrl, Field
 from typing import Dict, Any, Optional
 
-# Các Pydantic model dùng chung (tách riêng để tránh import vòng)
+# This file contains all shared Pydantic models to prevent circular imports.
 
-# Yêu cầu / phản hồi API
+# API Request/Response Models
 
 class OCRRequest(BaseModel):
     s3_path: str
@@ -27,7 +27,7 @@ class StatusResponse(BaseModel):
     result: Optional[Any] = None
 
 
-# Nội dung webhook
+# Webhook Payload Models
 
 class OCRMetaResponse(BaseModel):
     error_code: int
@@ -64,7 +64,7 @@ class ProfileResponse(BaseModel):
     profile_name: str
 
 
-# Giám sát hàng đợi
+# Queue Management Models
 
 class WorkerInfo(BaseModel):
     worker_name: str
@@ -79,16 +79,10 @@ class QueueStatusResponse(BaseModel):
     total_reserved_tasks: int
     messages_in_queue: int
     workers_detail: list[WorkerInfo]
-    status: str  # "idle", "busy", "paused"
-
-class QueueControlResponse(BaseModel):
-    queue_name: str
-    action: str  # "paused" hoặc "resumed"
-    status: str  # "success" hoặc "error"
-    message: str
+    status: str
 
 
-# Quản lý worker
+# Worker Management Models
 
 class WorkerStartRequest(BaseModel):
     queue_name: str = Field(..., description="Queue name (e.g., process_queue)")
@@ -109,13 +103,13 @@ class WorkerPIDInfo(BaseModel):
     log_file: str
 
 class WorkerStartResponse(BaseModel):
-    status: str  # "success", "partial", "skipped"
+    status: str
     message: str
     pids: list[WorkerPIDInfo]
     failed: Optional[list[Dict[str, Any]]] = None
 
 class WorkerStopResponse(BaseModel):
-    status: str  # "success" hoặc "not_found"
+    status: str
     message: str
     stopped: list[Dict[str, Any]]
     not_found: Optional[list[Dict[str, Any]]] = None
@@ -161,4 +155,3 @@ class PhieutinSubmitResponse(BaseModel):
     error_code: int
     error_message: str
     request_id: str
-

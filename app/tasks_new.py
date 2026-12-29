@@ -1,35 +1,31 @@
-import logging
 import os
 import shutil
 import torch
 import gc
-from celery import chain
 from celery.utils.log import get_task_logger
-import requests
 from .celery_app import celery_app
 from botocore.exceptions import ClientError
-from .utils import download_from_s3, convertPDFImage, send_webhook_sync, get_template_name, get_pdf_metadata, deskew, process_text, variants, insert_newline_after_title
+from .utils import download_from_s3, convertPDFImage, send_webhook_sync, get_template_name, get_pdf_metadata, deskew
 from .models import OCRWebhookResponse, OCRMetaResponse, OCRDataResponse
-from .flows_new import government_flow, curriculum_vitae_flow, chinhly_flow, _ocr_cropped_image_processing, hoso_flow
+from .flows_new import government_flow, chinhly_flow, _ocr_cropped_image_processing, hoso_flow
 from .flow_phieutin import phieutin_flow
 import cv2
 from dotenv import load_dotenv
 import psycopg2
 import json
 from datetime import datetime
-import time
 from urllib.parse import urlparse, unquote
 load_dotenv()
 
 
 celery_logger = get_task_logger(__name__)
 
-# Dấu hiệu temp đã chuẩn bị xong; task giao lại sẽ dùng lại
+# Marks a temp folder as prepared (PDF downloaded, pages split, page 1 deskewed).
 _PREPARED_MARKER = "prepared.json"
 
 
 def _load_prepared(temp_folder: str):
-    """Trả dữ liệu đã chuẩn bị trong thư mục temp nếu còn đủ tệp, ngược lại None."""
+    """Return file_path and image_paths if the temp folder is complete, else None."""
     try:
         with open(os.path.join(temp_folder, _PREPARED_MARKER), encoding="utf-8") as f:
             data = json.load(f)
@@ -48,11 +44,9 @@ def _save_prepared(temp_folder: str, file_path: str, image_paths: list) -> None:
 
 
 def _celery_db_connect(connect_timeout: int = 5):
-    """Kết nối PostgreSQL theo CELERY_RESULT_BACKEND."""
+    """Connect to the Celery result database."""
     url = os.getenv("CELERY_RESULT_BACKEND", "")
-    # Bỏ tiền tố SQLAlchemy: db+postgresql:// -> postgresql://
     url = url.replace("db+postgresql://", "postgresql://", 1)
-    # Bỏ tham số query psycopg2 không hỗ trợ
     url = url.split("?")[0]
     p = urlparse(url)
     password = unquote(p.password) if p.password else None
@@ -66,17 +60,17 @@ def _celery_db_connect(connect_timeout: int = 5):
     )
 
 
-# TASK 1: chuẩn bị tài liệu, chọn luồng
+# Preparation and routing task
 @celery_app.task(name="routing_and_preparation_task", bind=True, max_retries=0)
 def routing_and_preparation_task(self, s3_path: str, customer_id: int, config_template_id: int, access_key: str, secret_key: str, endpoint: str, callback_url: str, document_id: int):
-    """Tải PDF, chuyển ảnh, chọn luồng."""
+    """Download the file, split pages and choose the flow."""
     celery_logger.info(f"Routing & Prep Task ({self.request.id}): Starting for {s3_path}")
     temp_folder = f'./temp_processing/{self.request.id}'
 
     try:
         prepared = _load_prepared(temp_folder)
         if prepared:
-            # Task được giao lại sau khi dừng: dùng lại PDF và các trang đã tách
+            # A redelivered task reuses the pages already split
             file_path, image_paths, content_type = prepared["file_path"], prepared["image_paths"], 'application/pdf'
             celery_logger.info(f"Routing & Prep Task ({self.request.id}): Reusing {len(image_paths)} prepared page(s) in {temp_folder}")
         else:
@@ -101,7 +95,7 @@ def routing_and_preparation_task(self, s3_path: str, customer_id: int, config_te
             created_at_raw = created_at_raw[:14] if len(created_at_raw) >= 14 else ''
 
             from datetime import datetime
-            # Ngày tạo lấy từ metadata PDF, không có thì lấy thời điểm hiện tại
+            # Use the current time if the PDF has no creation date
             if created_at_raw and len(created_at_raw) == 14:
                 try:
                     created_at = datetime.strptime(created_at_raw, "%Y%m%d%H%M%S")
@@ -119,8 +113,6 @@ def routing_and_preparation_task(self, s3_path: str, customer_id: int, config_te
                 flow_type = 'chinhly'
             elif 'chính quyền' in template_name.lower():
                 flow_type = 'government'
-            elif 'lý lịch' in template_name.lower():
-                flow_type = 'cv'
             elif 'hồ sơ' in template_name.lower():
                 flow_type = 'hoso'
             elif 'phiếu tin' in template_name.lower():
@@ -144,10 +136,9 @@ def routing_and_preparation_task(self, s3_path: str, customer_id: int, config_te
             "callback_url": callback_url,
             "document_id": document_id
         }
-    # Lỗi S3
     except ClientError as e:
         if e.response['Error']['Code'] == 'NoSuchKey':
-            # Không có tệp: gửi webhook 404, không thử lại
+            # Do not retry when the file does not exist
             celery_logger.error(f"Routing & Prep Task ({self.request.id}) failed: File not found on S3 at {s3_path}.")
             error_response = OCRWebhookResponse(
                 meta=OCRMetaResponse(error_code=404, error_message=f"File not found on S3: {s3_path}"),
@@ -157,7 +148,6 @@ def routing_and_preparation_task(self, s3_path: str, customer_id: int, config_te
             celery_logger.info(f"the current response is {error_response}")
             send_webhook_sync(callback_url, error_response)
         else:
-            # Lỗi S3 khác (thông tin truy cập, quyền): trả 500
             celery_logger.error(f"Routing & Prep Task ({self.request.id}) failed with S3 error: {e}", exc_info=True)
             if self.request.retries >= self.max_retries:
                 error_response = OCRWebhookResponse(
@@ -169,7 +159,6 @@ def routing_and_preparation_task(self, s3_path: str, customer_id: int, config_te
             raise self.retry(exc=e, countdown=10)
 
     except Exception as e:
-        # Lỗi khác (chuyển PDF, mạng...)
         celery_logger.error(f"Routing & Prep Task ({self.request.id}) failed: {e}", exc_info=True)
         if self.request.retries >= self.max_retries:
             celery_logger.error(f"Task {self.request.id} failed permanently. Sending error webhook.")
@@ -182,15 +171,14 @@ def routing_and_preparation_task(self, s3_path: str, customer_id: int, config_te
         raise self.retry(exc=e, countdown=10)
 
     finally:
-        # Dọn thư mục tạm cả khi lỗi
         if 'temp_folder' in locals() and os.path.exists(temp_folder):
             pass
 
 
-# TASK 2: xử lý theo luồng
+# OCR dispatch task
 @celery_app.task(name="dispatch_and_process_task", bind=True, max_retries=0)
 def dispatch_and_process_task(self, context: dict):
-    """Xử lý tài liệu theo luồng."""
+    """Run the flow for the document type."""
     flow_type = context.get("flow_type")
     celery_logger.info(f"Dispatcher Task ({self.request.id}): Received context for flow: {flow_type}")
 
@@ -199,14 +187,11 @@ def dispatch_and_process_task(self, context: dict):
             result = chinhly_flow(context, celery_logger)
         elif flow_type == 'government':
             result = government_flow(context, celery_logger)
-        elif flow_type == 'cv':
-            result = curriculum_vitae_flow(context, celery_logger)
         elif flow_type == 'hoso':
             result = hoso_flow(context, celery_logger)
         elif flow_type == 'phieutin':
-            # Phiếu tin: không raise, trả context lỗi để chain chạy tiếp
+            # Phieutin does not raise so the chain continues
             if context.get("phieutin_error"):
-                # Bước trước lỗi: bỏ qua OCR
                 celery_logger.warning(f"Dispatcher Task ({self.request.id}): upstream phieutin error, skipping OCR.")
                 return context
             try:
@@ -227,7 +212,7 @@ def dispatch_and_process_task(self, context: dict):
     except Exception as e:
         celery_logger.error(f"Dispatcher Task ({self.request.id}) failed during flow '{flow_type}': {e}", exc_info=True)
 
-        # Gửi webhook lỗi (trừ luồng phiếu tin)
+        # Send the error webhook when retries are exhausted
         callback_url = context.get("callback_url")
         if self.request.retries >= self.max_retries:
             celery_logger.error(f"Task {self.request.id} failed permanently. Sending error webhook.")
@@ -251,10 +236,10 @@ def dispatch_and_process_task(self, context: dict):
         raise self.retry(exc=e, countdown=15)
 
 
-# TASK 3: gửi webhook, dọn thư mục tạm
+# Webhook and temp cleanup task
 @celery_app.task(bind=True, name="send_webhook_task", max_retries=0)
 def send_webhook_task(self, context: dict):
-    """Gửi webhook, dọn thư mục tạm."""
+    """Send the result and delete the temp folder."""
     request_id = self.request.id
     temp_folder = context.get("temp_folder")
     callback_url = context.get("callback_url", "")
@@ -300,11 +285,11 @@ def send_webhook_task(self, context: dict):
             torch.cuda.empty_cache()
         gc.collect()
 
-# TASK 4: nhận dạng ảnh vùng chọn (crop-ocr)
+# Single image OCR task
 
 @celery_app.task(name="ocr_process_task", bind=True, max_retries=0)
 def ocr_process_task(self, image_base64: str):
-    """Nhận dạng ảnh vùng chọn."""
+    """OCR one cropped image."""
     try:
         ocr_result = _ocr_cropped_image_processing(image_base64, celery_logger)
         return ocr_result
@@ -313,10 +298,10 @@ def ocr_process_task(self, image_base64: str):
         raise self.retry(exc=e, countdown=15)
 
 
-# TASK 5: lưu kết quả vào ocr_results
+# Database save task
 @celery_app.task(bind=True, name="save_results_to_db_task", max_retries=3)
 def save_results_to_db_task(self, context: dict):
-    """Lưu kết quả vào bảng ocr_results."""
+    """Save the OCR result to PostgreSQL."""
     request_id = context.get("request_id", self.request.id)
     callback_url = context.get("callback_url", "")
 
@@ -325,7 +310,6 @@ def save_results_to_db_task(self, context: dict):
         celery_logger.info(f"Context keys available: {list(context.keys())}")
         celery_logger.info(f"Context data - s3_path: {context.get('s3_path')}, customer_id: {context.get('customer_id')}, config_template_id: {context.get('config_template_id')}, callback_url: {callback_url}")
 
-        # Kết nối PostgreSQL celery_results
         conn = _celery_db_connect()
         cursor = conn.cursor()
 
@@ -352,7 +336,6 @@ def save_results_to_db_task(self, context: dict):
         """
         cursor.execute(create_table_query)
 
-        # Bổ sung cột mới cho bảng đã tạo trước đó
         alter_table_queries = [
             "ALTER TABLE ocr_results ADD COLUMN IF NOT EXISTS verified_json JSONB;",
             "ALTER TABLE ocr_results ADD COLUMN IF NOT EXISTS verified_at TIMESTAMP;",
@@ -411,12 +394,11 @@ def save_results_to_db_task(self, context: dict):
             raise self.retry(exc=e, countdown=30)
         else:
             celery_logger.error(f"Save DB Task ({request_id}): Failed permanently after {self.max_retries} retries.")
-            # Vẫn trả context để chain chạy tiếp
             return context
 
 
 def _log_dataslip_status(cursor, key_value: str, request_id: str, context_label: str):
-    """Ghi log trạng thái bản ghi dataslips (3 thành công, 4 lỗi, 5 đã kiểm tra)."""
+    """Log the status of a phieutin record."""
     try:
         cursor.execute("SELECT status FROM public.dataslips WHERE name = %s", (key_value,))
         row = cursor.fetchone()
@@ -428,10 +410,10 @@ def _log_dataslip_status(cursor, key_value: str, request_id: str, context_label:
         celery_logger.warning(f"Phieutin DB Task ({request_id}) [{context_label}]: failed to check status for name='{key_value}': {e}")
 
 
-# PHIẾU TIN 1: liệt kê PDF, tạo chain cho từng tệp
+# Phieutin task: list PDFs
 @celery_app.task(name="phieutin_prepare_task", bind=True, max_retries=0)
 def phieutin_prepare_task(self, s3_bucket: str, s3_prefix: str, companyid: int, access_key: str, secret_key: str, endpoint: str):
-    """Liệt kê PDF phiếu tin, tạo chain cho từng tệp."""
+    """Create one task chain per PDF file."""
     celery_logger.info(f"Phieutin Prepare Task ({self.request.id}): Listing s3://{s3_bucket}/{s3_prefix}")
 
     try:
@@ -477,17 +459,17 @@ def phieutin_prepare_task(self, s3_bucket: str, s3_prefix: str, companyid: int, 
         raise
 
 
-# PHIẾU TIN 1b: chuẩn bị từng tệp
+# Phieutin task: process one file
 @celery_app.task(name="phieutin_process_single_task", bind=True, max_retries=0)
 def phieutin_process_single_task(self, s3_path: str, companyid: int, access_key: str, secret_key: str, endpoint: str):
-    """Tải một phiếu tin, chuyển ảnh, chỉnh nghiêng trang 1."""
+    """Download the PDF and split pages."""
     celery_logger.info(f"Phieutin Single Task ({self.request.id}): Processing {s3_path}")
     temp_folder = f'./temp_processing/{self.request.id}'
 
     try:
         prepared = _load_prepared(temp_folder)
         if prepared:
-            # Task được giao lại sau khi dừng: dùng lại các trang đã tách
+            # A redelivered task reuses the pages already split
             image_paths = prepared["image_paths"]
             celery_logger.info(f"Phieutin Single Task ({self.request.id}): Reusing prepared pages in {temp_folder}")
         else:
@@ -517,8 +499,7 @@ def phieutin_process_single_task(self, s3_path: str, companyid: int, access_key:
 
     except Exception as e:
         celery_logger.error(f"Phieutin Single Task ({self.request.id}) failed: {e}", exc_info=True)
-        # Không raise: trả context lỗi để chain tới bước lưu
-        # Chưa có key nên chưa đặt được status=4, chỉ ghi log
+        # Return an error context so the chain continues
         return {
             "phieutin_error":     True,
             "phieutin_error_msg": str(e),
@@ -533,23 +514,22 @@ def phieutin_process_single_task(self, s3_path: str, companyid: int, access_key:
         pass
 
 
-# PHIẾU TIN 3: ghi CSDL nghiệp vụ
+# Phieutin task: write to database
 @celery_app.task(bind=True, name="save_phieutin_to_db_task", max_retries=3)
 def save_phieutin_to_db_task(self, context: dict):
-    """Cập nhật dataslips theo key: status 3 thành công, 4 lỗi."""
+    """Update the dataslips record."""
     request_id = context.get("request_id", self.request.id)
     dataslips_data = context.get("dataslips_data", {})
     temp_folder = context.get("temp_folder")
     key_value = dataslips_data.get("key", "")
 
-    # Bước trước lỗi (phieutin_error=True)
+    # The previous step failed
     if context.get("phieutin_error"):
         error_msg = context.get("phieutin_error_msg", "Unknown error")
         s3_path   = context.get("s3_path", "")
         celery_logger.error(f"Phieutin DB Task ({request_id}): upstream error for '{s3_path}': {error_msg}")
 
         if key_value:
-            # Có key: đặt status=4
             try:
                 conn = psycopg2.connect(
                     host=os.getenv("POSTGRES_HOST", "localhost"),
@@ -575,10 +555,8 @@ def save_phieutin_to_db_task(self, context: dict):
             except Exception as db_err:
                 celery_logger.error(f"Phieutin DB Task ({request_id}): Failed to set status=4: {db_err}")
         else:
-            # Không có key: không cập nhật được
             celery_logger.warning(f"Phieutin DB Task ({request_id}): No key available, cannot update DB status=4 for '{s3_path}'")
 
-        # Dọn thư mục tạm
         if temp_folder and os.path.exists(temp_folder):
             shutil.rmtree(temp_folder, ignore_errors=True)
         return context
@@ -599,7 +577,7 @@ def save_phieutin_to_db_task(self, context: dict):
 
         cursor.execute("ALTER TABLE public.dataslips ADD COLUMN IF NOT EXISTS path TEXT;")
 
-        # status <> 5: không ghi đè bản ghi cán bộ đã kiểm tra
+        # Do not overwrite records the user has verified
         update_query = """
         UPDATE public.dataslips
         SET hopso = %s, hososo = %s,

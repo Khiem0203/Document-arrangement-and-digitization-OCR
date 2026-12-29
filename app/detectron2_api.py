@@ -1,4 +1,4 @@
-from fastapi import FastAPI, UploadFile, File, HTTPException
+from fastapi import FastAPI, HTTPException
 import logging
 import traceback
 from detectron2.config import get_cfg
@@ -19,7 +19,7 @@ class ImageDetect(BaseModel):
 app=FastAPI()
 thing_classes =["BLANK","CHUCVU", "DATE", "IMAGE", "NO", "ORG", "PHULUC", "RECEIVE", "SAOY", "SENDTO", "SIGNER", "TABLE", "TEXT", "THELOAI", "VV"]
 def get_detectron_predictor():
-    """Nạp mô hình Detectron2 một lần."""
+    """Initializes and returns a singleton Detectron2 predictor instance."""
     global _predictor
     if _predictor is None:
         cfg = get_cfg()
@@ -34,7 +34,8 @@ def get_detectron_predictor():
     return _predictor
 
 def detectron_process(image_base64, image_path) -> list:
-    """Phát hiện vùng trên ảnh."""
+    """Processes an image using the lazily-initialized Detectron2 predictor."""
+    # Decode image from base64
     img_binary = base64.b64decode(image_base64)
     nparr = np.frombuffer(img_binary, np.uint8)
     img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
@@ -43,11 +44,14 @@ def detectron_process(image_base64, image_path) -> list:
         print(f"[Skipped] Cannot decode image from base64")
         return []
 
+    # Get predictor (singleton)
     predictor = get_detectron_predictor()
 
+    # Run inference
     outputs = predictor(img)
     instances = outputs["instances"]
 
+    # Build result list - EXACTLY like detectron.py original
     result = []
     for box, label, confidence_score in zip(
         instances.pred_boxes.tensor.cpu().numpy(),
@@ -56,7 +60,7 @@ def detectron_process(image_base64, image_path) -> list:
     ):
         x1, y1, x2, y2 = box
         class_name = MetadataCatalog.get("main_model_metadata").thing_classes[label]
-        # Mỗi vùng: [x1, y1, x2, y2, class_name, confidence_score]
+        # Return format: [x1, y1, x2, y2, class_name, confidence_score]
         result.append([int(x1), int(y1), int(x2), int(y2), class_name, float(confidence_score)])
 
     return result
