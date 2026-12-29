@@ -190,7 +190,7 @@ async def get_suggestions(
             port=5432,
             database="celery_results",
             user="your_celery_db_user",
-            password="tryAndTouchThisBitch"
+            password="your_celery_db_password"
         )
         cursor = conn.cursor()
 
