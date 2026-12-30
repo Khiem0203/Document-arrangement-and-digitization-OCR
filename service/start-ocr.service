@@ -3,12 +3,16 @@ Description=OCR Celery Service
 After=network.target postgresql.service rabbitmq-server.service
 
 [Service]
+Type=oneshot
+RemainAfterExit=yes
 User=your_user
 Group=your_group
 WorkingDirectory=/path/to/OCR_CELERY
 ExecStart=/bin/bash /path/to/OCR_CELERY/start-service.sh
 ExecStop=/bin/bash /path/to/OCR_CELERY/stop-service.sh
 Environment="PATH=/path/to/anaconda3/envs/ocr/bin:/usr/local/bin:/usr/bin:/bin"
+TimeoutStartSec=60
+TimeoutStopSec=60
 Restart=on-failure
 RestartSec=5
 
